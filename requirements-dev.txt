@@ -1,0 +1,4 @@
+-r requirements.txt
+gdstk>=0.9
+gerbonara>=1.6
+PyInstaller>=6.0

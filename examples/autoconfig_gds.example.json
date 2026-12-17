@@ -1,0 +1,15 @@
+{
+  "input": "layout.gds",
+  "layers": [1, 2],
+  "layer_outputs": {
+    "1": "layout_L1.gbr",
+    "2": "layout_L2.gbr"
+  },
+  "output_format": "custom",
+  "tolerance_um": 0.5,
+  "workers": 0,
+  "memory_limit_gb": 0,
+  "chunk_size_mb": 0,
+  "auto_start": true,
+  "overwrite": true
+}

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gerberslim"
+version = "17.0.0"
+description = "Streaming polygon-to-arc/D-code compressor for very large Gerber files"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "GerberSlim"}]
+dependencies = [
+    "PyQt5>=5.15,<6",
+    "psutil>=5.9",
+    "numpy>=1.24",
+    "shapely>=2.0",
+    "gdstk>=0.9",
+]
+
+[project.scripts]
+gerberslim = "gerber_compressor.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["gerber_compressor*"]
+
+[tool.setuptools.package-data]
+gerber_compressor = ["py.typed", "assets/*", "licenses/*.txt"]

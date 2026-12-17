@@ -1,0 +1,18 @@
+{
+  "input": "drawing.gbr",
+  "output": "drawing_compressed.gbr",
+  "output_format": "custom",
+  "tolerance_um": 0.5,
+  "simplify_lines": true,
+  "fit_arcs": true,
+  "fit_circles": true,
+  "flash_circles": false,
+  "recover_capsules": false,
+  "recover_merged_strokes": false,
+  "workers": 0,
+  "memory_limit_gb": 0,
+  "chunk_size_mb": 0,
+  "fast_mode": true,
+  "auto_start": true,
+  "overwrite": true
+}

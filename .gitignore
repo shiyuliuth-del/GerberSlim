@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+*.spec.bak
+.venv/
+venv/
+*.tmp
+.gerberslim_*/
+out/
+output/

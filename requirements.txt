@@ -1,0 +1,5 @@
+PyQt5>=5.15,<6
+psutil>=5.9
+numpy>=1.24
+shapely>=2.0
+gdstk>=0.9

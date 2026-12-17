@@ -94,10 +94,17 @@ _RAW_REGION_STMT_RE = (
     rb")"
 )
 _RAW_REGION_BODY_RE = re.compile(rb"(?:" + _RAW_REGION_STMT_RE + rb")+[ \t\r\n]*")
+_RAW_CANON_BODY_RE = re.compile(
+    rb"[ \t\r\n]*G01X-?\d+Y-?\d+D02\*\r\n"
+    rb"(?:(?:(?:G01)?X-?\d+Y-?\d+D01\*|"
+    rb"G0[23]X-?\d+Y-?\d+I-?\d+J-?\d+D01\*)\r\n)+"
+    rb"[ \t\r\n]*"
+)
 
 
-def _raw_region_last_axis(body: bytes, letter: int, default: int) -> int:
-    pos = body.rfind(bytes((letter,)))
+def _raw_region_last_axis_scan(body: bytes, letter: int, default: int):
+    tok = bytes((letter,))
+    pos = body.rfind(tok)
     while pos >= 0:
         j = pos + 1
         n = len(body)
@@ -111,8 +118,22 @@ def _raw_region_last_axis(body: bytes, letter: int, default: int) -> int:
                 return int(body[pos + 1:k])
             except ValueError:
                 pass
-        pos = body.rfind(bytes((letter,)), 0, pos)
-    return default
+        pos = body.rfind(tok, 0, pos)
+    return None
+
+
+def _raw_region_last_axis(body: bytes, letter: int, default: int) -> int:
+    # Last coordinate modal token sits at the tail of every normal region;
+    # scan a bounded suffix first and fall back to a full scan only when the
+    # suffix has no valid token.
+    tail = body[-512:] if len(body) > 512 else body
+    value = _raw_region_last_axis_scan(tail, letter, default)
+    if value is not None:
+        return value
+    if tail is body:
+        return default
+    value = _raw_region_last_axis_scan(body, letter, default)
+    return default if value is None else value
 
 
 def _copy_arc_region_raw(
@@ -129,17 +150,28 @@ def _copy_arc_region_raw(
     raw_start = getattr(stream, "last_start", None)
     if raw_start is None or raw_start >= stream.pos or stream.pos <= raw_start:
         return False
-    # Validate the whole body with one C-level full-match (allowed statements
-    # only; no extended/attributes/comments/D03/nested G36/legacy modal G7x).
-    if _RAW_REGION_BODY_RE.fullmatch(body) is None:
-        return False
-    d02_count = body.count(b"D02") + body.count(b"D2*")
-    d01_count = body.count(b"D01") + body.count(b"D1*")
-    # Only single-contour arc regions are guaranteed to be preserved verbatim
-    # by optimize_contour; multi-contour blocks may contain optimizable
-    # all-line contours and must use the general path.
-    if d02_count != 1 or d01_count == 0:
-        return False
+    # Validate the whole body with one C-level full-match.  The already
+    # canonical CRLF single-contour form (P26-style input) has a simpler
+    # backtracking-free regex; other valid legacy/whitespace variants fall
+    # back to the general statement grammar.
+    canonical = _RAW_CANON_BODY_RE.fullmatch(body) is not None
+    if canonical:
+        d02_count = 1
+        d01_count = body.count(b"D01*")
+        if d01_count == 0:
+            return False
+    else:
+        # Allowed statements only; no extended/attributes/comments/D03/
+        # nested G36/legacy modal G7x.
+        if _RAW_REGION_BODY_RE.fullmatch(body) is None:
+            return False
+        d02_count = body.count(b"D02") + body.count(b"D2*")
+        d01_count = body.count(b"D01") + body.count(b"D1*")
+        # Only single-contour arc regions are guaranteed to be preserved
+        # verbatim by optimize_contour; multi-contour blocks may contain
+        # optimizable all-line contours and must use the general path.
+        if d02_count != 1 or d01_count == 0:
+            return False
     # Ensure the generated-output modal state matches the source immediately
     # before the raw bytes (only needed after an optimized/flash predecessor;
     # consecutive raw regions already match and emit nothing extra).
@@ -167,14 +199,21 @@ def _copy_arc_region_raw(
     # fall back to the incoming state for axes never mentioned.
     state.x = _raw_region_last_axis(body, 0x58, state.x)
     state.y = _raw_region_last_axis(body, 0x59, state.y)
-    # Last explicit operation code.
+    # Last explicit operation code (modal tokens live at the tail).
+    tail = body[-512:] if len(body) > 512 else body
     last_op = None
     best_pos = -1
     for tok, op in ((b"D01*", 1), (b"D02*", 2), (b"D1*", 1), (b"D2*", 2)):
-        p = body.rfind(tok)
+        p = tail.rfind(tok)
         if p > best_pos:
             best_pos = p
             last_op = op
+    if last_op is None and tail is not body:
+        for tok, op in ((b"D01*", 1), (b"D02*", 2), (b"D1*", 1), (b"D2*", 2)):
+            p = body.rfind(tok)
+            if p > best_pos:
+                best_pos = p
+                last_op = op
     if last_op is not None:
         state.last_op = last_op
     # Last interpolation mode (G01/G02/G03 or legacy G1/G2/G3).
@@ -182,10 +221,17 @@ def _copy_arc_region_raw(
     interp = state.interp
     for tok, val in ((b"G01", 1), (b"G02", 2), (b"G03", 3),
                      (b"G1", 1), (b"G2", 2), (b"G3", 3)):
-        p = body.rfind(tok)
+        p = tail.rfind(tok)
         if p > best_pos:
             best_pos = p
             interp = val
+    if best_pos < 0 and tail is not body:
+        for tok, val in ((b"G01", 1), (b"G02", 2), (b"G03", 3),
+                         (b"G1", 1), (b"G2", 2), (b"G3", 3)):
+            p = body.rfind(tok)
+            if p > best_pos:
+                best_pos = p
+                interp = val
     state.interp = interp
     state.region = False
     # Update lightweight statistics for UI/CLI consistency.
@@ -193,8 +239,11 @@ def _copy_arc_region_raw(
     segs = d01_count
     stats.vertices_in += segs
     stats.vertices_out += segs
-    arc_count = (body.count(b"G02") + body.count(b"G03")
-                 + body.count(b"G2") + body.count(b"G3"))
+    if canonical:
+        arc_count = body.count(b"G02") + body.count(b"G03")
+    else:
+        arc_count = (body.count(b"G02") + body.count(b"G03")
+                     + body.count(b"G2") + body.count(b"G3"))
     stats.arcs += arc_count
     writer.copy_raw(stream.data, raw_start, m37[1], state)
     stream.pos = m37[1]
@@ -252,7 +301,10 @@ def _fast_region(
     fmt = state.format
     if not fmt.compatible():
         return None
-    if (fmt.zero == "L" and state.interp == 1 and options.flash_circles):
+    has_arc_tokens = (b"G02" in body or b"G03" in body
+                      or b"G2" in body or b"G3" in body)
+    if (not has_arc_tokens and fmt.zero == "L"
+            and state.interp == 1 and options.flash_circles):
         m = _SIMPLE_RECT_BODY_RE.fullmatch(body)
         if m is not None:
             g = m.groups()
@@ -315,18 +367,17 @@ def _fast_region(
     # keeps them verbatim).  Under multi-quadrant absolute integer format we
     # can copy the source region bytes directly instead of reparsing every
     # line and re-emitting +70% more statements.
-    if (b"G02" in body or b"G03" in body or b"G2" in body or b"G3" in body):
+    if has_arc_tokens:
         if (fmt.zero == "L" and state.quadrant == "multi"
                 and state.format.notation == "A"
                 and _copy_arc_region_raw(
                     stream, state, writer, body, m37, stats
                 )):
             return 1
-    if (b"%" in body or b"G02" in body or b"G03" in body or b"G04" in body
+    if (b"%" in body or has_arc_tokens or b"G04" in body
             or b"D03" in body or b"G36" in body or b"G74" in body
             or b"G75" in body or b"G70" in body or b"G71" in body
-            or b"G2" in body or b"G3" in body or b"M0" in body
-            or b"M1" in body or b"M2" in body):
+            or b"M0" in body or b"M1" in body or b"M2" in body):
         return None
     if b"D1*" in body or b"D2*" in body:
         return None
@@ -345,13 +396,14 @@ def _fast_region(
     fmt = state.format
     fast_ints = fmt.zero == "L" and fmt.compatible()
     point_re = _FAST_INT_POINT_RE if (fast_ints and b"." not in body) else _FAST_POINT_RE
-    for m in point_re.finditer(body):
+    # findall runs the scan in C and returns tuples directly, avoiding one
+    # Match object + groups() call per vertex on large GDS-derived regions.
+    for tx, ty, top in point_re.findall(body):
         npoints += 1
         if (npoints & 0xFFF) == 0:
             if cancel_event is not None and cancel_event.is_set():
                 raise CancelledError()
             _wait_region_paused(pause_event, cancel_event)
-        tx, ty, top = m.groups()
         if fast_ints and b"." not in tx:
             x = int(tx)
         else:

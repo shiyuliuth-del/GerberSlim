@@ -21,6 +21,20 @@ Gerber 与压缩结果都会保留（默认 `<名称>_converted.gbr` 与
 
 ---
 
+## V19 更新
+
+- **压缩速度系统性加速（综合 RouterLink Claude Opus / Gemini 4 Neon / Gemini 4 Carbon 审计意见）**：
+  - **复杂轮廓几何校验从 O(N²) 降为空间索引 O(N log N)**：TS10 类 GDS 多边形（数百~数千点、含大量拟合圆弧）原先每个轮廓对源/输出采样点做全对全线段距离循环，`verify_path_contour` 占据 Stage 4 CPU 大头。V19 改用 NumPy 向量化采样 + 弧段展开 + Shapely `STRtree`/GEOS `dwithin` 批量判定（精确距离校验仍完整保留；不通过样本回退原轮廓），并修复 `_flatten_path`/采样 Python 循环；20 MB TS10 转换 Gerber 压缩从 V18 的 >180 s 超时降至约 **9.4 s**（约 20×），完整 29 MB TS10 GDS（201.6 MB Gerber、179,989 多边形）端到端含转换 **88 s** 通过自定义校验。
+  - **含弧原始区域快速直通（Stage 4）**：新增 canonical CRLF 单轮廓含弧区域的无回溯校验/直通，避免每区域多次全量扫描；P26 8 MB 分块单核 0.68 s → **0.24 s**，654 MB 全量压缩阶段约 58 s → **8.0 s**。
+  - **自定义 identity 区域快速直通（Stage 5）**：对已是目标规范语法、且宏拓扑签名已停用的区域直接整块原样写出（保持宏化/去重与全部回退路径），P26 60 MB 重写由约 11 s 降至约 **4 s**，输出字节与旧路径完全一致。
+  - **诊断/安全修复**：补上 `_fast_region_block_identity`/`_fast_region_block` 缺失的 `src_mode = g`（含连续圆弧的合法区域不再掉回慢速逐语句路径）；`_fast_region_ok` 仅对 `G75` 多象限输入启用，修正直接重写 `G74` 单象限圆弧中心解析；`_fast_coord_parse` 直接处理 `D10+`/`G54D10+` 光圈选择；移除 `_region_arc` 重复调心；圆形/胶囊校验改为平方距离；修复 `_grow_arc` 快速路径回退重复拟合；限制 arc macro pending 内存（64 MB / 8192 桶）；修复 `_PagedReader.take_region_block` 的 `G37*` 语句边界判定。
+  - **GDS/OAS 转换加速**：大坐标数组发射改用批量 join，TS10 29 MB GDS→201 MB Gerber 转换 profiled 13 s → 4.3 s（3×），输出逐字节一致。
+  - **实测（本机 4 核 8 线程 / NVMe；不同时段宿主机负载波动明显，以下为同轮实测）**：
+    - P26 654 MB 全量（自定义输出）：压缩 **8.0 s**、格式化 **69.9 s**、校验 **29.5 s**，总计 **107.7 s**，输出 638,680,088 B 与上一版 SHA-256 完全一致，0 warnings，自定义校验通过。
+    - TS10 20 MB 转换切片：>180 s 超时 → **9.4 s**（含压缩/格式化/校验）；完整 TS10 GDS 端到端 **88.2 s**，输出 20,844,869 B（缩减 89.66%），自定义校验通过。
+    - P26 60 MB 重写：约 11.2 s → **3.9 s**，输出逐字节与旧路径一致；P26 8 MB worker 分块 0.68 s → **0.24 s**。
+  - **测试**：新增 `tests/test_v19.py` 覆盖空间校验与精确参考一致性、canonical identity 快速路径字节一致性、直接重写 G74 单象限圆弧中心；自动化测试共 **181** 个全部通过。
+
 ## V18 更新
 
 - **Release 压缩包加入一键打包 exe 的 bat 脚本**：`GerberSlim_V18.zip` 除运行必需文件（`main.py`、`GerberSlim.bat`、`gerber_compressor/`、`requirements.txt`）外，还包含 `build_windows.bat`、`GerberSlim.spec` 与 `VERSION`。Windows 解压后直接双击 `build_windows.bat`，脚本会自动安装依赖并调用 PyInstaller 构建单文件 windowed exe；无需再手动准备 spec 或输入 `pyinstaller` 命令。
@@ -216,7 +230,7 @@ Gerber 与压缩结果都会保留（默认 `<名称>_converted.gbr` 与
 无法映射 10 GB 虚拟地址空间，不在支持范围内。
 
 ```bash
-cd GerberSlim_V18
+cd GerberSlim_V19
 python3 -m pip install -r requirements.txt
 python3 main.py
 ```
@@ -266,7 +280,7 @@ python3 tools/gds_to_gerber_klayout.py design.gds out.gbr --layer 6
 
 Windows 源码运行只通过一个启动脚本：双击 `GerberSlim.bat`（使用 pythonw，
 不打开控制台）。Linux/开发环境直接 `python3 main.py`。
-打包后不需要 bat 或任何伴随文件，直接双击 `dist\GerberSlim_V18.exe`。
+打包后不需要 bat 或任何伴随文件，直接双击 `dist\GerberSlim_V19.exe`。
 
 ### 快速验证（小体积案例）
 
@@ -311,7 +325,7 @@ Windows 上运行 `build_windows.bat`（Release 压缩包已包含该脚本以�
 windowed** 配置（`console=False`，无 `COLLECT`），产物文件名始终带 `Vxx` 版本号：
 
 ```text
-dist/GerberSlim_V18.exe
+dist/GerberSlim_V19.exe
 ```
 
 ### 版本号规则
@@ -319,13 +333,13 @@ dist/GerberSlim_V18.exe
 每次交付前必须更新版本号，并让软件文件夹名、exe 名、源码包名都带版本：
 
 ```bash
-python3 tools/bump_version.py V19
+python3 tools/bump_version.py V20
 ```
 
 该脚本同步更新 `VERSION`、`gerber_compressor/__init__.py` 中的
 `__version__` 和 `pyproject.toml`。`GerberSlim.spec` 与
 `build_windows.bat` 直接读取 `VERSION`，并强制要求 `Vxx` 格式，因此 exe
-自动命名为 `GerberSlim_V<xx>.exe`（例如 `GerberSlim_V18.exe`）；源码文件夹/源码包/
+自动命名为 `GerberSlim_V<xx>.exe`（例如 `GerberSlim_V19.exe`）；源码文件夹/源码包/
 Release 压缩包同样使用 `GerberSlim_V<xx>` 命名。发布压缩包通过
 `python3 tools/make_release_zip.py` 生成，仅包含运行必需文件以及
 `build_windows.bat`、`GerberSlim.spec`、`VERSION`。

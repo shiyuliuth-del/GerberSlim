@@ -96,14 +96,22 @@ class _PagedReader:
         region-only files are not split into millions of tiny statements.
         Returns None when no terminating G37* exists.
         """
+        ws = b" \t\r\n"
         while True:
             pos = self._buf.find(b"G37*", self._abs)
-            if pos >= 0:
-                end = pos + 4
-                raw = bytes(self._buf[self._abs:end])
-                self._abs = end
-                self._compact()
-                return raw
+            while pos >= 0:
+                q = pos - 1
+                while q >= 0 and self._buf[q] in ws:
+                    q -= 1
+                # Only a standalone G37* statement terminates the block
+                # (match _FastLineReader: previous non-space byte is * or %).
+                if q < 0 or self._buf[q] in (0x2a, 0x25):
+                    end = pos + 4
+                    raw = bytes(self._buf[self._abs:end])
+                    self._abs = end
+                    self._compact()
+                    return raw
+                pos = self._buf.find(b"G37*", pos + 4)
             if self._eof:
                 return None
             self._fill()

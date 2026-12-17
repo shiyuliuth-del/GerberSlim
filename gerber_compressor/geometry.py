@@ -299,11 +299,26 @@ def _arc_is_consistent(
 def validate_circle(points: Sequence[Point], cx: float, cy: float, r: float, tol: float) -> bool:
     if r <= 0:
         return False
-    worst = _max_radial_residual(points, 0, len(points) - 1, cx, cy, r, True)
-    mx = (points[-1][0] + points[0][0]) * 0.5
-    my = (points[-1][1] + points[0][1]) * 0.5
-    worst = max(worst, abs(math.hypot(mx - cx, my - cy) - r))
-    return worst <= tol + 0.75
+    tol_eff = tol + 0.75
+    lo = r - tol_eff
+    hi = r + tol_eff
+    lo2 = lo * lo if lo > 0.0 else 0.0
+    hi2 = hi * hi
+    n = len(points)
+    for i in range(n):
+        x, y = points[i]
+        dx = x - cx
+        dy = y - cy
+        d2 = dx * dx + dy * dy
+        if d2 < lo2 or d2 > hi2:
+            return False
+        xb, yb = points[(i + 1) % n]
+        dx = (x + xb) * 0.5 - cx
+        dy = (y + yb) * 0.5 - cy
+        d2 = dx * dx + dy * dy
+        if d2 < lo2 or d2 > hi2:
+            return False
+    return True
 
 
 def fit_full_circle(points: Sequence[Point], tol: float) -> Optional[CircleShape]:
@@ -370,30 +385,38 @@ def validate_capsule(
     if vv <= 1e-18 or r <= 0:
         return False
     tol_eff = tol + 0.75
+    lo = r - tol_eff
+    hi = r + tol_eff
+    lo2 = lo * lo if lo > 0.0 else 0.0
+    hi2 = hi * hi
     n = len(points)
-    hyp = math.hypot
+    inv_vv = 1.0 / vv
     for i in range(n):
         x, y = points[i]
-        t = ((x - x1) * vx + (y - y1) * vy) / vv
+        t = ((x - x1) * vx + (y - y1) * vy) * inv_vv
         if t <= 0.0:
-            d = hyp(x - x1, y - y1)
+            dx, dy = x - x1, y - y1
         elif t >= 1.0:
-            d = hyp(x - x2, y - y2)
+            dx, dy = x - x2, y - y2
         else:
-            d = hyp(x - (x1 + t * vx), y - (y1 + t * vy))
-        if abs(d - r) > tol_eff:
+            dx = x - (x1 + t * vx)
+            dy = y - (y1 + t * vy)
+        d2 = dx * dx + dy * dy
+        if d2 < lo2 or d2 > hi2:
             return False
         xb, yb = points[(i + 1) % n]
         mx = (x + xb) * 0.5
         my = (y + yb) * 0.5
-        t = ((mx - x1) * vx + (my - y1) * vy) / vv
+        t = ((mx - x1) * vx + (my - y1) * vy) * inv_vv
         if t <= 0.0:
-            d = hyp(mx - x1, my - y1)
+            dx, dy = mx - x1, my - y1
         elif t >= 1.0:
-            d = hyp(mx - x2, my - y2)
+            dx, dy = mx - x2, my - y2
         else:
-            d = hyp(mx - (x1 + t * vx), my - (y1 + t * vy))
-        if abs(d - r) > tol_eff:
+            dx = mx - (x1 + t * vx)
+            dy = my - (y1 + t * vy)
+        d2 = dx * dx + dy * dy
+        if d2 < lo2 or d2 > hi2:
             return False
     return True
 
@@ -978,8 +1001,7 @@ def _grow_arc(
             if best_end > fast_end:
                 return best_end, *best_cand
             break
-        if valid_end > fast_end:
-            return valid_end, *valid_cand
+        return valid_end, *valid_cand
 
     e = s + 4
     cand = _arc_candidate(points, s, e, tol, min_sweep, ccw_hint)

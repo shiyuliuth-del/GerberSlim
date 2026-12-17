@@ -152,6 +152,34 @@ _FAST_REGION_LINE_RE = re.compile(
 )
 _FAST_REGION_START_RE = re.compile(rb"^(?:G01)?X(-?\d+)Y(-?\d+)D02\*$")
 
+# Exact canonical custom-RS-274X region grammar emitted by the identity fast
+# path.  Already-canonical inputs (P26-style FSLAX55 MOMM files) can be
+# validated in one C-level match and copied raw when they are not candidates
+# for arc macroization.
+_CANON_COORD = rb"(?:0|-?[1-9]\d{0,9})"
+_CANON_IJ = rb"(?:0|-?[1-9]\d{0,10})"
+_CANON_XY = rb"X" + _CANON_COORD + rb"Y" + _CANON_COORD
+_CANON_BARE = _CANON_XY + rb"D01\*\r\n"
+_CANON_G01LINE = rb"G01" + _CANON_XY + rb"D01\*\r\n"
+_CANON_ARCLINE = (
+    rb"G0[23]" + _CANON_XY + rb"I" + _CANON_IJ + rb"J" + _CANON_IJ
+    + rb"D01\*\r\n"
+)
+_CANON_HEADER = rb"G01" + _CANON_XY + rb"D02\*\r\n"
+_CANON_REGION_RE = re.compile(
+    rb"G36\*\r\n" + _CANON_HEADER
+    + rb"(?:" + _CANON_BARE + rb")*"
+    + rb"(?:(?:" + _CANON_ARCLINE + rb")+"
+    + rb"(?:" + _CANON_G01LINE + rb"(?:" + _CANON_BARE + rb")*)?)*"
+    + rb"G37\*\r\n"
+)
+_CANON_HEADER_MATCH_RE = re.compile(
+    rb"^G36\*\r\nG01X(-?\d+)Y(-?\d+)D02\*\r\n"
+)
+_CANON_LINE_FINDALL_RE = re.compile(
+    rb"(G0([23]))?X(-?\d+)Y(-?\d+)(?:I(-?\d+)J(-?\d+))?D01\*\r\n"
+)
+
 
 def _split_region_statements(block: bytes) -> list[bytes]:
     """Split a raw region body into Gerber statement byte strings."""
@@ -1554,6 +1582,9 @@ class _Rewriter:
         self._simple_bucket_limit = 4096
         self._arc_macro_budget_ready = False
         self._arc_macro_enabled = False
+        self._arc_pending_bytes = 0
+        self._arc_pending_limit = 64 << 20
+        self._arc_bucket_limit = 8192
 
     # ------------------------------------------------------------------
     # source helpers
@@ -1579,7 +1610,8 @@ class _Rewriter:
         self._scale_xy = None
         f = self.src_state.format
         self._fast_region_ok = bool(
-            self.custom and f.seen and f.zero == "L"
+            self.custom and self.src_quadrant == "multi"
+            and f.seen and f.zero == "L"
             and f.notation == "A" and f.compatible()
             and self.src_state.unit_mm > 0
         )
@@ -1962,7 +1994,16 @@ class _Rewriter:
             return
         if self.custom:
             # Keep radius difference within 3 target units (0.03 um for 5.5).
-            ncx, ncy = _tune_arc_center(px, py, tx, ty, cx, cy, 3)
+            # Skip the expensive search when the integer sufficient test
+            # already proves |r1 - r2| <= 3 (the caller usually tuned once).
+            r1sq = (cx - px) * (cx - px) + (cy - py) * (cy - py)
+            r2sq = (cx - tx) * (cx - tx) + (cy - ty) * (cy - ty)
+            rd = r1sq - r2sq
+            rmin = r1sq if r1sq < r2sq else r2sq
+            if rd * rd > 36 * rmin:
+                ncx, ncy = _tune_arc_center(px, py, tx, ty, cx, cy, 3)
+            else:
+                ncx, ncy = cx, cy
             io = ncx - px
             jo = ncy - py
             if io == 0 and jo == 0:
@@ -2522,6 +2563,7 @@ class _Rewriter:
             ce.ensure_region_header()
         for _ax, _ay, raw in pending:
             if raw:
+                self._arc_pending_bytes -= len(raw)
                 ce.write_raw(raw)
                 self.region_count += 1
 
@@ -2541,6 +2583,7 @@ class _Rewriter:
             for b in self._arc_buckets.values():
                 if b.dcode == 0 and not b.template.disabled:
                     b.pending = []
+            self._arc_pending_bytes = 0
             for b in self._simple_buckets.values():
                 if b.dcode == 0 and not b.disabled:
                     b.pending = []
@@ -2701,6 +2744,7 @@ class _Rewriter:
         self.custom_new_adds.append(f"%ADD{dcode}{macro_name}*%")
         bucket.dcode = dcode
         bucket.pending = []
+        self._arc_pending_bytes -= sum(len(rec[2]) for rec in pending)
         for ax, ay, _raw in pending:
             self._emit_arc_macro_flash(dcode, ax, ay)
         return True
@@ -2988,6 +3032,8 @@ class _Rewriter:
         key = (id(matched), b_idx)
         bucket = self._arc_buckets.get(key)
         if bucket is None:
+            if len(self._arc_buckets) >= self._arc_bucket_limit:
+                return False
             bucket = _ArcBucket(matched, angle_center)
             self._arc_buckets[key] = bucket
         if bucket.disabled or matched.disabled:
@@ -2995,12 +3041,105 @@ class _Rewriter:
         if bucket.dcode:
             self._emit_arc_macro_flash(bucket.dcode, x0, y0)
             return True
+        # Bound total pending raw-region memory; when the budget is full this
+        # region is emitted directly through the normal raw path instead.
+        if self._arc_pending_bytes + len(out_bytes) > self._arc_pending_limit:
+            return False
         # Verify orientation error + shape error stays within tolerance.
         # (Shape error was already bounded against shape_budget; bucket half
         # width contributes <= angle_budget by construction.)
         bucket.pending.append((x0, y0, out_bytes))
+        self._arc_pending_bytes += len(out_bytes)
         if len(bucket.pending) >= bucket.need:
             self._finalize_arc_bucket(bucket)
+        return True
+
+    def _fast_region_block_identity_canonical(self, block: bytes):
+        """Fast path for input regions already in exact canonical custom form.
+
+        Validates the entire block with one C-level regex, then scans lines
+        with a vectorised findall parser to verify arc radii, reject zero
+        length/degenerate segments, and compute the arc topology signature.
+        If that signature is already disabled for arc macroization, the raw
+        block is emitted unchanged (the same bytes the line-by-line identity
+        path would rebuild).  Active macroization signatures, non-canonical
+        syntax, bad radii or edge cases return None and use the full path.
+        """
+        if not self._arc_sig_disabled:
+            return None
+        idx = block.rfind(b"G37*")
+        if idx < 0:
+            return None
+        tail = block[idx + 4:]
+        if tail not in (b"", b"\r\n"):
+            return None
+        out_bytes = b"G36*" + block[:idx + 4] + b"\r\n"
+        if _CANON_REGION_RE.fullmatch(out_bytes) is None:
+            return None
+        hm = _CANON_HEADER_MATCH_RE.match(out_bytes)
+        if hm is None:
+            return None
+        start_x = int(hm.group(1))
+        start_y = int(hm.group(2))
+        header_end = hm.end()
+        body_end = len(out_bytes) - 6  # len("G37*\r\n")
+        cur_x, cur_y = start_x, start_y
+        sig = bytearray()
+        has_arc = False
+        last_arc = False
+        limit = _CUSTOM_COORD_LIMIT
+        for garc, arc_digit, xs, ys, is_, js in _CANON_LINE_FINDALL_RE.findall(
+            out_bytes, header_end, body_end
+        ):
+            nx = int(xs)
+            ny = int(ys)
+            if nx <= -limit or nx >= limit or ny <= -limit or ny >= limit:
+                return None
+            if garc:
+                if not is_ or not js:
+                    return None
+                io = int(is_)
+                jo = int(js)
+                if io == 0 and jo == 0:
+                    return None
+                r1sq = io * io + jo * jo
+                dx = nx - (cur_x + io)
+                dy = ny - (cur_y + jo)
+                r2sq = dx * dx + dy * dy
+                rd = r1sq - r2sq
+                rmin = r1sq if r1sq < r2sq else r2sq
+                if rd * rd > 36 * rmin:
+                    if abs(math.sqrt(r1sq) - math.sqrt(r2sq)) > 3.0 + 1e-9:
+                        return None  # arc centre needs _tune_arc_center
+                sig.append(2 if arc_digit == b"2" else 3)
+                has_arc = True
+                last_arc = True
+            else:
+                if is_ or js:
+                    return None
+                if nx == cur_x and ny == cur_y:
+                    return None  # identity path would drop a zero-length segment
+                sig.append(0)
+                last_arc = False
+            cur_x, cur_y = nx, ny
+        if not has_arc or cur_x != start_x or cur_y != start_y:
+            return None
+        # Count check: every D01 line in the region body must have been
+        # consumed by the parser (defensive against unexpected syntax).
+        if out_bytes.count(b"D01*", header_end, body_end) != len(sig):
+            return None
+        if bytes(sig) not in self._arc_sig_disabled:
+            return None
+        ce = self.custom_emitter
+        if not ce.layer_header_written:
+            ce.ensure_region_header()
+        ce.write_raw(out_bytes)
+        self.src_x, self.src_y = cur_x, cur_y
+        self.src_last_op = 1
+        self.src_interp = (2 if sig[-1] == 2 else 3) if last_arc else 1
+        self.out_point_defined = True
+        self.region_point = (start_x, start_y)
+        self.region_count += 1
         return True
 
     def _fast_region_block_identity(self, block: bytes) -> bool:
@@ -3011,6 +3150,9 @@ class _Rewriter:
         keeping V17's integer arc-radius check, bounds guard and buffered
         writer.
         """
+        canonical = self._fast_region_block_identity_canonical(block)
+        if canonical is not None:
+            return canonical
         if b"%" in block or b"G04" in block or b"G36*" in block:
             return False
         idx = block.rfind(b"G37*")
@@ -3145,6 +3287,7 @@ class _Rewriter:
                 seg_pts.append((nx, ny))
                 seg_infos.append((cx, cy, g == 2))
                 out_mode = g
+                src_mode = g
                 cur_x, cur_y = nx, ny
             else:
                 if nx != cur_x or ny != cur_y:
@@ -3400,6 +3543,7 @@ class _Rewriter:
                 seg_pts.append((tx, ty))
                 seg_infos.append((cx, cy, g == 2))
                 out_mode = g
+                src_mode = g
                 cur_sx, cur_sy = src_nx, src_ny
                 cur_tx, cur_ty = tx, ty
             else:
@@ -3715,6 +3859,25 @@ class _Rewriter:
                             text = raw_s.decode("utf-8", "replace")
                             self._write_out(text)
                         continue
+                    # Fast aperture selection (D10+, G54D10+) avoids the
+                    # generic statement parser on flash-heavy layouts.
+                    if raw_s.endswith(b"*"):
+                        fast_d = None
+                        if raw_s[:1] == b"D":
+                            digits = raw_s[1:-1]
+                            if digits.isdigit():
+                                fast_d = int(digits)
+                        elif raw_s.startswith(b"G54D"):
+                            digits = raw_s[4:-1]
+                            if digits.isdigit():
+                                fast_d = int(digits)
+                        if fast_d is not None and fast_d >= 10:
+                            if self.src_region:
+                                raise TargetFormatError("区域内不允许选择光圈")
+                            if self.custom and self.defs is not None:
+                                fast_d = self.defs.aliases.get(fast_d, fast_d)
+                            self.src_aperture = fast_d
+                            continue
                     # Normal statements: fast absolute leading-zero path
                     # avoids ParsedStatement allocation and per-axis parsing
                     # for millions of coordinate/arc lines.
@@ -3768,9 +3931,13 @@ class _Rewriter:
                             self.src_state.unit_name = "MM"
                             self._invalidate_scale()
                         elif g == 74:
-                            self.src_quadrant = "single"
+                            if self.src_quadrant != "single":
+                                self.src_quadrant = "single"
+                                self._invalidate_scale()
                         elif g == 75:
-                            self.src_quadrant = "multi"
+                            if self.src_quadrant != "multi":
+                                self.src_quadrant = "multi"
+                                self._invalidate_scale()
                         elif g in (54, 55):
                             pass
                         elif g in (90, 91):

@@ -513,8 +513,7 @@ def convert_to_gerber(
                 if cancelled():
                     raise ConversionCancelled()
                 chunk = ints_arr[start:start + 4096].tolist()
-                for x, y in chunk:
-                    out_append(f"X{x}Y{y}D01*\n")
+                out_append("".join([f"X{x}Y{y}D01*\n" for x, y in chunk]))
                 flush_buffer()
             out_append(f"X{x0}Y{y0}D01*\nG37*\n")
         if total_polygons & 0x3FFF == 0:

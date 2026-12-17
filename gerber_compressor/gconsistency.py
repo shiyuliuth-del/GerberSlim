@@ -62,11 +62,86 @@ def _ring_segments(points: Sequence[Point]) -> list[tuple]:
     return segs
 
 
+_FAST_VERIFY_BACKEND = None
+_FAST_VERIFY_MIN_PRODUCT = 1024
+
+
+def _load_fast_verify_backend():
+    """Lazily import Shapely/NumPy for the spatial-index verification path."""
+    global _FAST_VERIFY_BACKEND
+    if _FAST_VERIFY_BACKEND is None:
+        try:
+            import numpy as np
+            import shapely
+            from shapely.strtree import STRtree
+            _FAST_VERIFY_BACKEND = (np, shapely, STRtree)
+        except Exception:  # pragma: no cover - optional acceleration
+            _FAST_VERIFY_BACKEND = False
+    return _FAST_VERIFY_BACKEND
+
+
+def _sample_array_np(np, a_points):
+    """Vertices plus edge midpoint/quarter samples used by directed_ring_dev."""
+    arr = np.asarray(a_points, dtype=np.float64)
+    nxt = np.concatenate((arr[1:], arr[:1]), axis=0)
+    mid = (arr + nxt) * 0.5
+    parts = [arr, mid]
+    long_edge = (np.abs(arr[:, 0] - nxt[:, 0])
+                 + np.abs(arr[:, 1] - nxt[:, 1])) > 1.0
+    if bool(long_edge.any()):
+        a = arr[long_edge]
+        delta = nxt[long_edge] - a
+        parts.append(a + delta * 0.25)
+        parts.append(a + delta * 0.75)
+    return np.concatenate(parts, axis=0)
+
+
+def _fast_ring_geometry(a_points: Sequence[Point], b_segs: Sequence[tuple]):
+    backend = _load_fast_verify_backend()
+    if not backend:
+        return None
+    np, shapely, STRtree = backend
+    if not a_points or not b_segs:
+        return None
+    sample_arr = _sample_array_np(np, a_points)
+    samples = shapely.points(sample_arr)
+    seg_arr = np.asarray(b_segs, dtype=np.float64).reshape(-1, 2, 2)
+    lines = shapely.linestrings(seg_arr)
+    tree = STRtree(lines)
+    return np, shapely, samples, lines, tree
+
+
+def _fast_directed_ring_dev(a_points: Sequence[Point], b_segs: Sequence[tuple]):
+    """Same sampled point-to-boundary deviation using a C spatial index.
+
+    The legacy nested loops are O(|a| * |b|), which dominates GDS-derived
+    layouts with thousand-vertex polygons (e.g. TS10).  The sample set is
+    kept identical (vertices, edge midpoints and quarter points); Shapely's
+    STRtree finds each sample's nearest target segment in C and GEOS computes
+    the exact segment distance.  Small rings stay on the pure-Python path.
+    """
+    geom = _fast_ring_geometry(a_points, b_segs)
+    if geom is None:
+        return float("inf") if not a_points or not b_segs else None
+    np, shapely, samples, lines, tree = geom
+    idx = tree.query_nearest(samples, all_matches=False)
+    if idx.size == 0:
+        return float("inf")
+    distances = shapely.distance(samples, lines[idx[1]])
+    return float(distances.max())
+
+
 def _directed_ring_dev(a_points: Sequence[Point], b_segs: Sequence[tuple]) -> float:
     worst2 = 0.0
     n = len(a_points)
     if n == 0 or not b_segs:
         return float("inf")
+    # Keep small contours on the allocation-free pure-Python path; switch to
+    # the spatial index when the quadratic product would become expensive.
+    if n * len(b_segs) >= 4096:
+        fast = _fast_directed_ring_dev(a_points, b_segs)
+        if fast is not None:
+            return fast
     for i in range(n):
         ax, ay = a_points[i]
         bx, by = a_points[(i + 1) % n]
@@ -157,6 +232,76 @@ def _arc_steps(r: float, sweep: float, tol: float) -> int:
     return max(6, min(720, n))
 
 
+def _flatten_path_array(np, path, tol: float):
+    """NumPy counterpart of _flatten_path returning an (N, 2) coordinate array."""
+    points = path.points
+    n = len(points)
+    if n == 0:
+        return np.empty((0, 2), dtype=np.float64)
+    arcs = path.arcs or [None] * n
+    if n == 1:
+        arc = arcs[0] if arcs else None
+        x, y = points[0]
+        if arc is None:
+            return np.asarray([(x, y)], dtype=np.float64)
+        r = math.hypot(x - arc.cx, y - arc.cy)
+        a0 = math.atan2(y - arc.cy, x - arc.cx)
+        sweep = 2.0 * math.pi
+        steps = _arc_steps(r, sweep, tol)
+        sign = -1.0 if arc.cw else 1.0
+        angles = a0 + sign * sweep * np.arange(steps, dtype=np.float64) / steps
+        return np.column_stack((
+            np.rint(arc.cx + r * np.cos(angles)),
+            np.rint(arc.cy + r * np.sin(angles)),
+        ))
+    xs: list = []
+    ys: list = []
+    xadd = xs.append
+    yadd = ys.append
+    for i in range(n):
+        x1, y1 = points[i]
+        x2, y2 = points[(i + 1) % n]
+        xadd(x1)
+        yadd(y1)
+        arc = arcs[i] if i < len(arcs) else None
+        if arc is None:
+            continue
+        r = math.hypot(x1 - arc.cx, y1 - arc.cy)
+        if r <= 0:
+            continue
+        a0 = math.atan2(y1 - arc.cy, x1 - arc.cx)
+        a1 = math.atan2(y2 - arc.cy, x2 - arc.cx)
+        if arc.cw:
+            sweep = (a0 - a1) % (2 * math.pi)
+            sign = -1.0
+        else:
+            sweep = (a1 - a0) % (2 * math.pi)
+            sign = 1.0
+        if sweep < 1e-10 and (x1 == x2 and y1 == y2):
+            sweep = 2 * math.pi
+        if sweep < 1e-10:
+            continue
+        steps = _arc_steps(r, sweep, tol)
+        if steps > 1:
+            if steps >= 8:
+                angles = a0 + sign * sweep * np.arange(
+                    1, steps, dtype=np.float64
+                ) / steps
+                xs.extend(np.rint(arc.cx + r * np.cos(angles)).astype(np.int64).tolist())
+                ys.extend(np.rint(arc.cy + r * np.sin(angles)).astype(np.int64).tolist())
+            else:
+                for k in range(1, steps):
+                    a = a0 + sign * sweep * k / steps
+                    xadd(round(arc.cx + r * math.cos(a)))
+                    yadd(round(arc.cy + r * math.sin(a)))
+    return np.column_stack((xs, ys))
+
+
+def _ring_lines_np(np, shapely, arr):
+    nxt = np.concatenate((arr[1:], arr[:1]), axis=0)
+    return shapely.linestrings(np.stack((arr, nxt), axis=1))
+
+
 def verify_path_contour(shape, points: Sequence[Point], tol: float) -> tuple[bool, float]:
     """Check a fitted PathShape against the source contour boundary."""
     if not getattr(shape, "points", None):
@@ -164,6 +309,43 @@ def verify_path_contour(shape, points: Sequence[Point], tol: float) -> tuple[boo
     src = list(points)
     if not src:
         return False, float("inf")
+    allowed = max(0.0, tol) + 2.5
+    backend = _load_fast_verify_backend()
+    if backend:
+        np, shapely, STRtree = backend
+        try:
+            out_arr = _flatten_path_array(np, shape, tol)
+        except Exception:
+            return False, float("inf")
+        if len(out_arr) == 0:
+            return False, float("inf")
+        if len(out_arr) < 3 and not (
+            len(shape.points) == 1 and shape.arcs and shape.arcs[0] is not None
+        ):
+            return False, float("inf")
+        if len(src) * len(out_arr) >= _FAST_VERIFY_MIN_PRODUCT:
+            src_arr = np.asarray(src, dtype=np.float64)
+            src_samples = shapely.points(_sample_array_np(np, src_arr))
+            out_samples = shapely.points(_sample_array_np(np, out_arr))
+            out_lines = _ring_lines_np(np, shapely, out_arr)
+            src_lines = _ring_lines_np(np, shapely, src_arr)
+            out_tree = STRtree(out_lines)
+            pairs = out_tree.query(src_samples, predicate="dwithin", distance=allowed)
+            if pairs.size == 0:
+                return False, allowed + 1.0
+            counts = np.bincount(pairs[0], minlength=len(src_samples))
+            if not (counts.size == len(src_samples) and counts.min() > 0):
+                return False, allowed + 1.0
+            src_tree = STRtree(src_lines)
+            pairs = src_tree.query(out_samples, predicate="dwithin", distance=allowed)
+            if pairs.size == 0:
+                return False, allowed + 1.0
+            counts = np.bincount(pairs[0], minlength=len(out_samples))
+            if not (counts.size == len(out_samples) and counts.min() > 0):
+                return False, allowed + 1.0
+            # Successful verification only needs the boolean; callers use
+            # ``dev`` solely in failure diagnostics, so allowed is a safe bound.
+            return True, allowed
     try:
         out_pts = _flatten_path(shape, tol)
     except Exception:
@@ -178,9 +360,7 @@ def verify_path_contour(shape, points: Sequence[Point], tol: float) -> tuple[boo
     d1 = _directed_ring_dev(src, out_segs)
     d2 = _directed_ring_dev(out_pts, src_segs)
     dev = max(d1, d2)
-    allowed = max(0.0, tol) + 2.5
     return dev <= allowed, dev
-
 
 def _polygon_boundary_points(poly_pts: Sequence[Point]) -> list[Point]:
     if not poly_pts:
@@ -195,20 +375,36 @@ def _polygon_boundary_points(poly_pts: Sequence[Point]) -> list[Point]:
 
 
 def verify_circle(points: Sequence[Point], shape, tol: float) -> tuple[bool, float]:
-    worst = 0.0
+    allowed = max(0.0, tol) + 1.5
+    r = float(shape.radius)
+    cx = float(shape.cx)
+    cy = float(shape.cy)
+    lo = r - allowed
+    hi = r + allowed
+    lo2 = lo * lo if lo > 0.0 else 0.0
+    hi2 = hi * hi
+    worst2 = 0.0
     n = len(points)
     for i in range(n):
         x, y = points[i]
-        d = abs(math.hypot(x - shape.cx, y - shape.cy) - shape.radius)
-        if d > worst:
-            worst = d
+        dx = x - cx
+        dy = y - cy
+        d2 = dx * dx + dy * dy
+        # Convert instantaneous squared bounds only for diagnostics on fail.
+        if d2 < lo2 or d2 > hi2:
+            worst = abs(math.sqrt(d2) - r)
+            return False, worst
         xb, yb = points[(i + 1) % n]
-        mx, my = (x + xb) * 0.5, (y + yb) * 0.5
-        d = abs(math.hypot(mx - shape.cx, my - shape.cy) - shape.radius)
-        if d > worst:
-            worst = d
-    allowed = max(0.0, tol) + 1.5
-    return worst <= allowed, worst
+        dx = (x + xb) * 0.5 - cx
+        dy = (y + yb) * 0.5 - cy
+        d2 = dx * dx + dy * dy
+        if d2 < lo2 or d2 > hi2:
+            worst = abs(math.sqrt(d2) - r)
+            return False, worst
+        if d2 > worst2:
+            worst2 = d2
+    # Report a conservative bound for passing shapes (callers ignore dev).
+    return True, max(0.0, math.sqrt(worst2) - r if math.sqrt(worst2) > r else r - math.sqrt(worst2))
 
 
 def verify_rectangle(points: Sequence[Point], shape, tol: float) -> tuple[bool, float]:

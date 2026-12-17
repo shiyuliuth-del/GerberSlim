@@ -21,6 +21,12 @@ Gerber 与压缩结果都会保留（默认 `<名称>_converted.gbr` 与
 
 ---
 
+## V18 更新
+
+- **Release 压缩包加入一键打包 exe 的 bat 脚本**：`GerberSlim_V18.zip` 除运行必需文件（`main.py`、`GerberSlim.bat`、`gerber_compressor/`、`requirements.txt`）外，还包含 `build_windows.bat`、`GerberSlim.spec` 与 `VERSION`。Windows 解压后直接双击 `build_windows.bat`，脚本会自动安装依赖并调用 PyInstaller 构建单文件 windowed exe；无需再手动准备 spec 或输入 `pyinstaller` 命令。
+- **打包后的 exe 文件名强制带版本号 `Vxx`**：`VERSION` 必须符合 `Vxx` 格式（当前 `V18`）；`GerberSlim.spec` 读取 `VERSION` 并生成为 `dist/GerberSlim_V18.exe`，`build_windows.bat` 同样校验 `VERSION` 以 `V` 开头并检查 `dist\GerberSlim_%VERSION%.exe` 是否存在；格式不符会直接报错，避免出现不带版本号的 exe 文件名。
+- **发布脚本与回归测试**：新增 `tools/make_release_zip.py` 统一生成只含运行必需文件与打包脚本的最小 Release 压缩包；新增 `tests/test_v18.py` 校验 Release 内容、一键打包脚本及 exe 版本命名规则。自动化测试共 **178** 个全部通过。
+
 ## V17 更新
 
 - **自定义RS-274X 输出链路加速（针对流程耗时从约 30 分钟增长到接近 90 分钟的问题）**：
@@ -210,7 +216,7 @@ Gerber 与压缩结果都会保留（默认 `<名称>_converted.gbr` 与
 无法映射 10 GB 虚拟地址空间，不在支持范围内。
 
 ```bash
-cd GerberSlim_V17
+cd GerberSlim_V18
 python3 -m pip install -r requirements.txt
 python3 main.py
 ```
@@ -260,7 +266,7 @@ python3 tools/gds_to_gerber_klayout.py design.gds out.gbr --layer 6
 
 Windows 源码运行只通过一个启动脚本：双击 `GerberSlim.bat`（使用 pythonw，
 不打开控制台）。Linux/开发环境直接 `python3 main.py`。
-打包后不需要 bat 或任何伴随文件，直接双击 `dist\GerberSlim_V17.exe`。
+打包后不需要 bat 或任何伴随文件，直接双击 `dist\GerberSlim_V18.exe`。
 
 ### 快速验证（小体积案例）
 
@@ -300,11 +306,12 @@ python3 -m pip install pyinstaller
 pyinstaller --noconfirm --clean GerberSlim.spec
 ```
 
-Windows 上运行 `build_windows.bat`。`GerberSlim.spec` 是 **onefile +
-windowed** 配置（`console=False`，无 `COLLECT`），产物只有：
+Windows 上运行 `build_windows.bat`（Release 压缩包已包含该脚本以及
+`GerberSlim.spec`、`VERSION`，解压后双击即可）。`GerberSlim.spec` 是 **onefile +
+windowed** 配置（`console=False`，无 `COLLECT`），产物文件名始终带 `Vxx` 版本号：
 
 ```text
-dist/GerberSlim_V17.exe
+dist/GerberSlim_V18.exe
 ```
 
 ### 版本号规则
@@ -312,14 +319,16 @@ dist/GerberSlim_V17.exe
 每次交付前必须更新版本号，并让软件文件夹名、exe 名、源码包名都带版本：
 
 ```bash
-python3 tools/bump_version.py 0.5.1
+python3 tools/bump_version.py V19
 ```
 
 该脚本同步更新 `VERSION`、`gerber_compressor/__init__.py` 中的
 `__version__` 和 `pyproject.toml`。`GerberSlim.spec` 与
-`build_windows.bat` 直接读取 `VERSION`，因此 exe 自动命名为
-`GerberSlim_v<版本>.exe`；源码文件夹/源码包同样使用
-`GerberSlim_v<版本>` 命名。
+`build_windows.bat` 直接读取 `VERSION`，并强制要求 `Vxx` 格式，因此 exe
+自动命名为 `GerberSlim_V<xx>.exe`（例如 `GerberSlim_V18.exe`）；源码文件夹/源码包/
+Release 压缩包同样使用 `GerberSlim_V<xx>` 命名。发布压缩包通过
+`python3 tools/make_release_zip.py` 生成，仅包含运行必需文件以及
+`build_windows.bat`、`GerberSlim.spec`、`VERSION`。
 
 双击 exe 即可启动，无控制台窗口，也不需要旁边放 Qt/资源/许可文件；
 前端资源和证书已通过 `collect_data_files` 嵌入单文件。程序入口已调用

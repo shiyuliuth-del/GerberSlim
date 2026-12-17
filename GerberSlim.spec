@@ -1,8 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
+import re
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules, collect_data_files
 
 VERSION = Path("VERSION").read_text(encoding="ascii").strip()
+if not re.fullmatch(r"V\d+", VERSION):
+    raise SystemExit(f"VERSION must be in Vxx format (for example V18), got {VERSION!r}")
 
 hidden = []
 for name in ("gerber_compressor", "gdstk"):

@@ -153,6 +153,17 @@ Flash 按光圈连续分组、写前 `%LM/%LR/%LS` 强制恢复、GDS 2D `x_offs
   边界渲染差异，几何边界实测偏差 0.216 µm）；`tolerance=0` 输出 0 像素差。
 - **自动化测试**：新增 `tests/test_v16.py` 20 个回归，共 **163** 个测试全部通过。
 
+## V18 补充验证（Release 一键打包脚本与 exe 版本命名）
+
+- Release 压缩包由 `tools/make_release_zip.py` 生成，除运行必需文件
+  （`main.py`、`GerberSlim.bat`、`gerber_compressor/`、`requirements.txt`）外，
+  包含 `build_windows.bat`、`GerberSlim.spec` 与 `VERSION`，不包含 tests/docs/
+  tools/examples 或 `__pycache__`/pyc。
+- `VERSION` 为 `V18`，`GerberSlim.spec` 校验 `Vxx` 格式并输出
+  `name=f"GerberSlim_{VERSION}"`（即 `GerberSlim_V18.exe`）；`build_windows.bat`
+  读取并校验 `VERSION`，检查并提示 `dist\GerberSlim_%VERSION%.exe`。
+- 新增 `tests/test_v18.py`，自动化测试共 **178** 个全部通过。
+
 ## V17 补充验证（性能、启动 JSON 配置、图标）
 
 - **自动化测试**：新增 `tests/test_v17.py`（启动 JSON 解析/缺失默认状态/无效 JSON

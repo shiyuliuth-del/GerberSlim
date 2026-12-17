@@ -25,7 +25,7 @@ Gerber 与压缩结果都会保留（默认 `<名称>_converted.gbr` 与
 
 - **自定义RS-274X 输出链路加速（针对流程耗时从约 30 分钟增长到接近 90 分钟的问题）**：
   - **Stage 4 含圆弧 G36 区域原样直通**：含圆弧轮廓在 worker 中本来就不会被几何简化（`preserve_contour` 原样保留）；V17 在单轮廓、多象限、前导零绝对整数格式下直接校验语法并 `copy_raw` 原始区域字节，只解析末坐标/末 G/D 模态更新状态，不再逐行 `parse_statement`/`ContourBuilder`/重新排版。P26 类含弧大图 Stage 4 的 853,798 个区域不再空耗约 900 核·秒，也不再产生 +72% 中间行数膨胀；20 MB 切片压缩由 2.91 s 降至约 **0.38 s**。
-  - **非 identity 栅格整块快速格式化**：`custom` 目标格式不再只认 `FSLAX55Y55 MOMM`；GDS/OAS 转换生成的 `FSLAX46Y46 MOMM`、LinkCAD 的 `FSLAX36Y36 MOIN` 等现在同样走 `_fast_region_block`，一次性完成整数重标定、弧心调心、微弧量化塌缩保护、闭合和规范行生成；缩放转换器按格式缓存并特化（identity 免函数调用、整数倍/分母 10 约分整数舍入、去掉逐坐标 `divmod/hypot`），每轴只用显式出现时换算。
+  - **非 identity 栅格整块快速格式化**：`custom` 目标格式不再只认 `FSLAX55Y55 MOMM`；GDS/OAS 转换生成的 `FSLAX46Y46 MOMM`、LinkCAD 的 `FSLAX36Y36 MOIN` 等现在同样走 `_fast_region_block`，一次性完成整数重标定、弧心调心、微弧量化塌缩保护、闭合和规范行生成；缩放转换器按格式缓存并特化（整数倍/分母 10 约分整数舍入、去掉逐坐标 `divmod/hypot`），每轴只用显式出现时换算；identity 输入保持独立的精简热循环（无逐行缩放分支与函数调用），只增加整数半径快速校验与输出范围保护。
   - **恢复自定义格式可用的压缩识别**：`custom` 现在启用 `flash_circles` 与 `recover_capsules`（仅 `recover_merged_strokes` 因会展开成大量重叠 G36 仍保持禁用）。C 光圈圆闪光原生输出；R/P 光圈在头部一次性转为 `%AMMACRO<D>` Primitive 4 宏，O 光圈在容差>0 时按 1/4 容差弦高一次性离散为宏（容差=0 时保持精确圆弧 G36）；压缩 worker 恢复矩形直通快路径，并能在同一批次/跨分块内识别圆形、矩形、正多边形、长圆、胶囊。跨分块生成的相同几何光圈（不同 chunk D 码）自动归并到规范 D 码并在 Flash 时通过 alias 重映射，彻底消除“每块重复 `%ADD`”和 D 码快速耗尽问题。
   - **在线精确多边形宏化**：移除旧的全文件 `_count_simple_region_shapes` 预扫描（无论 48/64 MB 阈值），全直线闭合多边形在线按“相对首顶点坐标元组”精确哈希分桶（有界 32 MB/4096 桶 pending 缓存 + 3~64 次自适应回本阈值），不再受 32 个模板上限影响（200+ 种矩形尺寸均可宏化，且容差=0 也保持精确宏化）；带圆弧区域继续按拓扑签名分桶预烘焙宏，轴对齐/0° 实例保持逐坐标精确。
   - **输出器与写出批量化**：`_CustomEmitter` 增加 1 MB 输出缓冲、批量 Flash 分组字节拼接、8 MB 临时文件拷贝；胶囊/圆弧描边区域用单次 `bytearray` 字节模板直出（水平/垂直胶囊免 `hypot/div`），`_tune_arc_center` 仅在半径差超过 3 单位时搜索；中间临时文件 `body_fp`/`buf_fp` 放在输出同盘目录并使用 1 MB 缓冲，删除中间 `output.tmp` 的无谓 `fsync`，最终拼接采用 8 MB 块。
@@ -33,7 +33,7 @@ Gerber 与压缩结果都会保留（默认 `<名称>_converted.gbr` 与
   - **实测（本机 4 核 8 线程 / NVMe）**：
     - 20 MB 真实自定义切片（P26 前 20.97 MB，含 27,779 个带弧区域）：V15 58.2 s → V16 8.92 s → **V17 3.43 s**（压缩 **0.38 s**、格式化 2.21 s、校验 0.80 s），输出 20,505,915 B，校验通过；进度事件最大间隔 0.33 s。
     - 20 MB `FSLAX46` 转换切片（TS10 GDS 转出）：V16 自定义重写 33.6 s → **2.76 s**（约 12×），且不再有全文件预扫描；输出验证通过。
-    - 654 MB P26 全量：见本轮实测日志（压缩、格式化、校验均显著下降），输出经自定义校验与 Gerbv 验证。
+    - 654 MB P26 全量：输出 638,680,088 B（853,798 个含弧区域）经自定义校验通过；针对 P26 这类已是 `FSLAX55Y55 MOMM` 的含弧 identity 输入，V17 保留无逐行缩放分支的专用快速循环，避免通用化在整图格式化上产生回归；20 MB 切片与 60 MB 重写对比显示 V17 总耗时明显低于 V16。
 - **启动时自动读取 exe 同目录 JSON 配置**：
   - 程序启动时自动检查软件目录（打包后为 `GerberSlim_*.exe` 同目录，源码运行为项目根目录）下的 JSON 配置：优先 `GerberSlim.json`、`gerberslim.json`、`config.json`、`autoconfig.json`、`自动配置.json`、`配置文件.json`、`配置.json`；如果这些都没有但目录下恰好只有一个 `*.json`，则使用该文件；多个歧义 JSON 或没有 JSON 时不做任何自动操作，保持原有默认/持久设置状态。
   - JSON 支持：`input`（必需，相对路径相对 JSON 所在目录解析）、`output`、`layers`（GDS/OAS 选层：数组/逗号字符串/`{"2":"layer2.gbr"}` 映射/对象数组）、`layer_outputs`、`output_dir`、`overwrite`（自动模式下是否允许覆盖，默认 `true`）、`auto_start`（默认 `true`）。压缩参数可直接写顶层或放在 `"options": {...}` 内，覆盖全部 `Options` 字段：`tolerance_um`、`simplify_lines`、`fit_arcs`、`fit_circles`、`flash_circles`、`recover_capsules`、`recover_merged_strokes`、`workers`、`memory_limit_gb`、`chunk_size_mb`、`max_contour_points`、`output_format`（`custom`/`x1`/`x2`/`x3` 或中文标签）、`fast_mode`/`compat`、`keep_gds_library`、`verbose` 等，并提供 `tolerance`/`format`/`memory_gb`/`chunk_mb`/`no_*` 等常用别名。

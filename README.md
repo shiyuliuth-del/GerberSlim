@@ -21,6 +21,27 @@ Gerber 与压缩结果都会保留（默认 `<名称>_converted.gbr` 与
 
 ---
 
+## V20 更新（GPT 6.3 Astra 代码审计与质量优先加速）
+
+- **几何/格式正确性修复（输出质量不变或更好）**：
+  - **canonical 区域解析器修复 + 去除灾难性正则回溯**：`_parse_canonical_region_block` 单遍扫描替代嵌套 `_CANON_REGION_RE`（长连续圆弧后接非规范行不再指数回溯）；拒绝直线段携带 I/J、拒绝仅 D02 的空区域、校验闭合/零长/圆弧半径差。
+  - **近整圆圆弧不再被静默丢弃**：FS46→FS55 等重标定下起终点量化重合但实际扫角接近 360° 的圆弧（以及自定义圆弧描边/通用路径）会在源弧中点拆分输出两段受控圆弧，仅真正低于目标网格分辨率的微小弧才丢弃；新增回归测试。
+  - **薄 C 形/环形扇区不再误判为实心圆**：`validate_circle`/`verify_circle` 增加包围面积与完整径向校验并精确计算偏差；假圆不再被实心闪光替换；对应空心图形保留原始轮廓。
+  - **模态状态修复**：`fastpath._scan_modal` 独立跟踪最新 G70/G71 单位与 G74/G75 象限，并保持扩展 `%MO` 与 G7x 的先后顺序；`apply_statement` 与 `_Rewriter` 支持 G90/G91 并同步失效绝对坐标快速路径门控。
+  - **扩展块 `%` 扫描边界修复**：`_scan_definitions` / `_scan_modern_header` 改用语句边界感知的 `_iter_extended_blocks`，G04 注释中的 `%` 或 `%%` 不再与后续 `%ADD` 错配。
+  - **其他质量加固**：非精确矩形快速路径补 `verify_rectangle`；`verify_path_contour` 对 Shapely/GEOS 不支持的 `dwithin` 异常安全回退标量路径，正向通过后才构建反向采样树并复用已舍入 NumPy 点集；arc pending 字节计数在异常路径保持一致。
+- **质量保持的加速**：
+  - identity 区域在 `_fast_region_block` 入口直接分派，避免重复 `%`/G04 扫描与分割；`block.count(b"*")` 只计算一次；canonical 区域单遍扫描器；`_iter_crlf_lines` 以三组 C-level `bytes.count` 校验 CRLF，去除 4 MB 级临时副本。
+  - `OutputWriter` 增加上下文安全的矩形光圈键缓存（直接属性变更如 MOMM↔MOIN 仍正确失效），引擎矩形预检查复用该键；输出逐字节不变。
+- **质量回归验证**：
+  - P26 654 MB 全量 V20 输出 638,680,088 B，SHA-256 与 V17/V18/V19 完全一致（`91d02042…f4e4`），0 warnings，自定义校验通过。
+  - P26 60 MB 重写输出与 V19 golden 逐字节一致；TS10 20 MB 转换切片输出与 V19 golden 逐字节一致（2,965,771 B，SHA-256 `950040ec…537c`）。
+  - 新增 `tests/test_v20.py`（canonical 解析拒绝非法 IJ/空区域、近整圆拆分、C 形扇区非圆、G7x 模态独立、G04 注释 `%`/`%%`、坏半径/非规范区域）；自动化测试共 **187** 个全部通过。
+- **GPT 6.3 Astra 后续建议（本轮未全量落地，供后续评估）**：
+  - 编译型（Cython/C）canonical 区域扫描/校验器、RDP/Kasa/arc-consistency 内核，可进一步将 P26 格式化+校验从约 90 s 压到 30 s 级，但需保持 Python 回退与逐字节回归。
+  - Stage 5/6 全并行化因光圈编号、宏发现、分块模态顺序与诊断行号强依赖当前顺序执行，Astra 建议在正确性门禁完善后再推进；本轮明确不跳过独立 Stage 6 校验，也不做放宽容差/重排浮点运算的近似提速。
+  - 其他已识别但本轮未改写的语义风险：闭合 D01 铜面填充启发式、嵌套多轮廓极性/挖空、GDS `to_polygons()` 异常处理与 `$$$` 顶层单元、磁盘重试字节偏移等，建议后续单独建立几何等价与异常注入测试后修复。
+
 ## V19 更新
 
 - **压缩速度系统性加速（综合 RouterLink Claude Opus / Gemini 4 Neon / Gemini 4 Carbon 审计意见）**：
@@ -230,7 +251,7 @@ Gerber 与压缩结果都会保留（默认 `<名称>_converted.gbr` 与
 无法映射 10 GB 虚拟地址空间，不在支持范围内。
 
 ```bash
-cd GerberSlim_V19
+cd GerberSlim_V20
 python3 -m pip install -r requirements.txt
 python3 main.py
 ```
@@ -280,7 +301,7 @@ python3 tools/gds_to_gerber_klayout.py design.gds out.gbr --layer 6
 
 Windows 源码运行只通过一个启动脚本：双击 `GerberSlim.bat`（使用 pythonw，
 不打开控制台）。Linux/开发环境直接 `python3 main.py`。
-打包后不需要 bat 或任何伴随文件，直接双击 `dist\GerberSlim_V19.exe`。
+打包后不需要 bat 或任何伴随文件，直接双击 `dist\GerberSlim_V20.exe`。
 
 ### 快速验证（小体积案例）
 
@@ -325,7 +346,7 @@ Windows 上运行 `build_windows.bat`（Release 压缩包已包含该脚本以�
 windowed** 配置（`console=False`，无 `COLLECT`），产物文件名始终带 `Vxx` 版本号：
 
 ```text
-dist/GerberSlim_V19.exe
+dist/GerberSlim_V20.exe
 ```
 
 ### 版本号规则
@@ -333,13 +354,13 @@ dist/GerberSlim_V19.exe
 每次交付前必须更新版本号，并让软件文件夹名、exe 名、源码包名都带版本：
 
 ```bash
-python3 tools/bump_version.py V20
+python3 tools/bump_version.py V21
 ```
 
 该脚本同步更新 `VERSION`、`gerber_compressor/__init__.py` 中的
 `__version__` 和 `pyproject.toml`。`GerberSlim.spec` 与
 `build_windows.bat` 直接读取 `VERSION`，并强制要求 `Vxx` 格式，因此 exe
-自动命名为 `GerberSlim_V<xx>.exe`（例如 `GerberSlim_V19.exe`）；源码文件夹/源码包/
+自动命名为 `GerberSlim_V<xx>.exe`（例如 `GerberSlim_V20.exe`）；源码文件夹/源码包/
 Release 压缩包同样使用 `GerberSlim_V<xx>` 命名。发布压缩包通过
 `python3 tools/make_release_zip.py` 生成，仅包含运行必需文件以及
 `build_windows.bat`、`GerberSlim.spec`、`VERSION`。

@@ -30,6 +30,7 @@ class OutputWriter:
         self.unit_mm = initial.unit_mm
         self.unit_name = initial.unit_name
         self._apertures: dict[tuple, int] = {}
+        self._rect_key_cache: dict[tuple, tuple] = {}
         self._next_aperture = 0
         # Gerbv and several legacy CAM readers cap D-codes at 9999.  Generated
         # apertures use a free low block and are redefined at each chunk; this
@@ -357,14 +358,27 @@ class OutputWriter:
             return cached
         return self._new_aperture(key, f"C,{definition}")
 
+    def rectangle_aperture_key(self, width_units: float, height_units: float) -> tuple:
+        ctx = self._aperture_context()
+        units = (ctx, width_units, height_units)
+        key = self._rect_key_cache.get(units)
+        if key is None:
+            key = (
+                "R",
+                self._aperture_decimal(width_units),
+                self._aperture_decimal(height_units),
+                ctx,
+            )
+            if len(self._rect_key_cache) < 2048:
+                self._rect_key_cache[units] = key
+        return key
+
     def rectangle_aperture(self, width_units: float, height_units: float) -> Optional[int]:
-        w = self._aperture_decimal(width_units)
-        h = self._aperture_decimal(height_units)
-        key = ("R", w, h, self._aperture_context())
+        key = self.rectangle_aperture_key(width_units, height_units)
         cached = self._apertures.get(key)
         if cached is not None:
             return cached
-        return self._new_aperture(key, f"R,{w}X{h}")
+        return self._new_aperture(key, f"R,{key[1]}X{key[2]}")
 
     def obround_aperture(self, width_units: float, height_units: float) -> Optional[int]:
         w = self._aperture_decimal(width_units)

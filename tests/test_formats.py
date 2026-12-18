@@ -308,7 +308,7 @@ class ModernProfileTests(unittest.TestCase):
             _engine(inp, out2, "x2").run()
             text = out2.read_text("utf-8")
             self.assertIn("%LR90*%", text)
-            self.assertIn("%TF.GenerationSoftware,GerberSlim,GerberSlim,V19*%", text)
+            self.assertIn("%TF.GenerationSoftware,GerberSlim,GerberSlim,V20*%", text)
             validate_target_file(str(out2), "x2")
 
     def test_x2_attributes_generation_md5_and_x3_stripping(self):
@@ -324,7 +324,7 @@ class ModernProfileTests(unittest.TestCase):
             inp.write_text(src, encoding="ascii")
             _engine(inp, out, "x2").run()
             text = out.read_text("utf-8")
-            self.assertIn("%TF.GenerationSoftware,GerberSlim,GerberSlim,V19*%", text)
+            self.assertIn("%TF.GenerationSoftware,GerberSlim,GerberSlim,V20*%", text)
             self.assertIn("%TF.FileFunction,Copper,L1,Top*%", text)
             self.assertNotIn("%TF.MD5", text)
             ta = text.index("%TA.AperFunction,SMDPad,CuDef*%")

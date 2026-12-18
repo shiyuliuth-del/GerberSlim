@@ -311,6 +311,7 @@ def verify_path_contour(shape, points: Sequence[Point], tol: float) -> tuple[boo
         return False, float("inf")
     allowed = max(0.0, tol) + 2.5
     backend = _load_fast_verify_backend()
+    out_pts = None
     if backend:
         np, shapely, STRtree = backend
         try:
@@ -324,32 +325,49 @@ def verify_path_contour(shape, points: Sequence[Point], tol: float) -> tuple[boo
         ):
             return False, float("inf")
         if len(src) * len(out_arr) >= _FAST_VERIFY_MIN_PRODUCT:
-            src_arr = np.asarray(src, dtype=np.float64)
-            src_samples = shapely.points(_sample_array_np(np, src_arr))
-            out_samples = shapely.points(_sample_array_np(np, out_arr))
-            out_lines = _ring_lines_np(np, shapely, out_arr)
-            src_lines = _ring_lines_np(np, shapely, src_arr)
-            out_tree = STRtree(out_lines)
-            pairs = out_tree.query(src_samples, predicate="dwithin", distance=allowed)
-            if pairs.size == 0:
-                return False, allowed + 1.0
-            counts = np.bincount(pairs[0], minlength=len(src_samples))
-            if not (counts.size == len(src_samples) and counts.min() > 0):
-                return False, allowed + 1.0
-            src_tree = STRtree(src_lines)
-            pairs = src_tree.query(out_samples, predicate="dwithin", distance=allowed)
-            if pairs.size == 0:
-                return False, allowed + 1.0
-            counts = np.bincount(pairs[0], minlength=len(out_samples))
-            if not (counts.size == len(out_samples) and counts.min() > 0):
-                return False, allowed + 1.0
-            # Successful verification only needs the boolean; callers use
-            # ``dev`` solely in failure diagnostics, so allowed is a safe bound.
-            return True, allowed
-    try:
-        out_pts = _flatten_path(shape, tol)
-    except Exception:
-        return False, float("inf")
+            try:
+                src_arr = np.asarray(src, dtype=np.float64)
+                src_samples = shapely.points(_sample_array_np(np, src_arr))
+                out_lines = _ring_lines_np(np, shapely, out_arr)
+                out_tree = STRtree(out_lines)
+                pairs = out_tree.query(
+                    src_samples, predicate="dwithin", distance=allowed
+                )
+                if pairs.size == 0:
+                    return False, allowed + 1.0
+                counts = np.bincount(pairs[0], minlength=len(src_samples))
+                if not (counts.size == len(src_samples) and counts.min() > 0):
+                    return False, allowed + 1.0
+                # Only build reverse-direction samples/tree after forward pass,
+                # saving work on rejected contours while keeping both checks.
+                out_samples = shapely.points(_sample_array_np(np, out_arr))
+                src_lines = _ring_lines_np(np, shapely, src_arr)
+                src_tree = STRtree(src_lines)
+                pairs = src_tree.query(
+                    out_samples, predicate="dwithin", distance=allowed
+                )
+                if pairs.size == 0:
+                    return False, allowed + 1.0
+                counts = np.bincount(pairs[0], minlength=len(out_samples))
+                if not (counts.size == len(out_samples) and counts.min() > 0):
+                    return False, allowed + 1.0
+                return True, allowed
+            except Exception:
+                # Old/unsupported GEOS or malformed backend input: fall back
+                # to the scalar exact path instead of aborting compression.
+                pass
+        # Reuse the already-rounded array to avoid flattening twice.
+        try:
+            out_pts = [
+                (int(x), int(y)) for x, y in out_arr.astype(int).tolist()
+            ]
+        except Exception:
+            out_pts = None
+    if out_pts is None:
+        try:
+            out_pts = _flatten_path(shape, tol)
+        except Exception:
+            return False, float("inf")
     if not out_pts:
         return False, float("inf")
     # A single point is only valid as a full circle arc.
@@ -383,28 +401,47 @@ def verify_circle(points: Sequence[Point], shape, tol: float) -> tuple[bool, flo
     hi = r + allowed
     lo2 = lo * lo if lo > 0.0 else 0.0
     hi2 = hi * hi
-    worst2 = 0.0
+    min_d2 = float("inf")
+    max_d2 = 0.0
+    area2 = 0
     n = len(points)
+    failed = False
     for i in range(n):
         x, y = points[i]
+        xb, yb = points[(i + 1) % n]
+        area2 += x * yb - xb * y
         dx = x - cx
         dy = y - cy
         d2 = dx * dx + dy * dy
-        # Convert instantaneous squared bounds only for diagnostics on fail.
+        if d2 < min_d2:
+            min_d2 = d2
+        if d2 > max_d2:
+            max_d2 = d2
         if d2 < lo2 or d2 > hi2:
-            worst = abs(math.sqrt(d2) - r)
-            return False, worst
-        xb, yb = points[(i + 1) % n]
+            failed = True
         dx = (x + xb) * 0.5 - cx
         dy = (y + yb) * 0.5 - cy
         d2 = dx * dx + dy * dy
+        if d2 < min_d2:
+            min_d2 = d2
+        if d2 > max_d2:
+            max_d2 = d2
         if d2 < lo2 or d2 > hi2:
-            worst = abs(math.sqrt(d2) - r)
-            return False, worst
-        if d2 > worst2:
-            worst2 = d2
-    # Report a conservative bound for passing shapes (callers ignore dev).
-    return True, max(0.0, math.sqrt(worst2) - r if math.sqrt(worst2) > r else r - math.sqrt(worst2))
+            failed = True
+    area = abs(area2) * 0.5
+    expected = math.pi * r * r
+    bound = 2.0 * math.pi * r * allowed + math.pi * allowed * allowed
+    area_bad = abs(area - expected) > bound
+    if min_d2 == float("inf"):
+        return False, float("inf")
+    dev_hi = math.sqrt(max_d2) - r
+    dev_lo = r - math.sqrt(min_d2)
+    worst = max(0.0, dev_hi, dev_lo)
+    if failed or area_bad:
+        if area_bad:
+            worst = max(worst, abs(area - expected) / max(1.0, 2.0 * math.pi * r))
+        return False, worst
+    return True, worst
 
 
 def verify_rectangle(points: Sequence[Point], shape, tol: float) -> tuple[bool, float]:

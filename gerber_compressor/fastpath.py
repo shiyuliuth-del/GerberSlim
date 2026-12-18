@@ -326,6 +326,8 @@ def _scan_modal(data, start: int, end: int, state: GraphicsState) -> None:
     pos = start
     extended_ranges: list[tuple[int, int]] = []
     lo_scan = max(0, start - 1)
+    last_ext_unit_pos = -1
+    last_ext_unit = None
     while True:
         p0 = data.find(b"%", pos, end)
         if p0 < 0:
@@ -343,6 +345,15 @@ def _scan_modal(data, start: int, end: int, state: GraphicsState) -> None:
         block = data[p0:p1 + 1]
         p = parse_statement(block, state)
         apply_statement(p, state)
+        for cmd in block[1:-1].split(b"*"):
+            up = cmd.strip().upper()
+            if up.startswith(b"MO"):
+                if b"MM" in up[:4]:
+                    last_ext_unit_pos = p1
+                    last_ext_unit = (1.0, "MM")
+                elif b"IN" in up[:4]:
+                    last_ext_unit_pos = p1
+                    last_ext_unit = (25.4, "IN")
         if state.step_repeat:
             raise FastPathUnsupported("步进重复 (SR) 暂不支持快速并行")
         pos = p1 + 1
@@ -402,28 +413,34 @@ def _scan_modal(data, start: int, end: int, state: GraphicsState) -> None:
     if interp_val is not None:
         state.interp = interp_val
 
-    # G7x: quadrant (G74/G75) and unit (G70/G71), scanned together.
-    quad_pos = data.rfind(b"G7", start, end)
-    while quad_pos >= start:
-        after = quad_pos + 3
-        if (after < len(data) and data[quad_pos + 2] in b"012345"
-                and data[after] in b"XYIJ* \t\r\n"
-                and _is_statement_start(data, quad_pos, lo_stmt)
-                and not (extended_ranges and _in_ranges(quad_pos, extended_ranges))
-                and not _is_comment_statement(data, quad_pos, lo_stmt)):
-            code = data[quad_pos + 2]
-            if code in (0x34, 0x35):
-                state.quadrant = "single" if code == 0x34 else "multi"
-                break
-            if code in (0x30, 0x31):
-                if code == 0x30:
-                    state.unit_mm = 25.4
-                    state.unit_name = "IN"
-                else:
-                    state.unit_mm = 1.0
-                    state.unit_name = "MM"
-                break
-        quad_pos = data.rfind(b"G7", start, quad_pos)
+    # G7x: quadrant (G74/G75) and unit (G70/G71) are independent modal
+    # commands and must each be taken from their own latest valid occurrence.
+    def _last_g7(codes):
+        p = data.rfind(b"G7", start, end)
+        while p >= start:
+            after = p + 3
+            if (after < len(data) and data[p + 2] in codes
+                    and data[after] in b"XYIJ* \t\r\n"
+                    and _is_statement_start(data, p, lo_stmt)
+                    and not (extended_ranges and _in_ranges(p, extended_ranges))
+                    and not _is_comment_statement(data, p, lo_stmt)):
+                return p, data[p + 2]
+            p = data.rfind(b"G7", start, p)
+        return None
+
+    quad_hit = _last_g7((0x34, 0x35))
+    if quad_hit is not None:
+        state.quadrant = "single" if quad_hit[1] == 0x34 else "multi"
+    unit_hit = _last_g7((0x30, 0x31))
+    if unit_hit is not None and unit_hit[0] > last_ext_unit_pos:
+        if unit_hit[1] == 0x30:
+            state.unit_mm = 25.4
+            state.unit_name = "IN"
+        else:
+            state.unit_mm = 1.0
+            state.unit_name = "MM"
+    elif last_ext_unit is not None:
+        state.unit_mm, state.unit_name = last_ext_unit
 
     # Legacy absolute/incremental notation (G90/G91).  Fast chunking only
     # supports absolute coordinates; reject incremental mode across chunks.

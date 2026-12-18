@@ -305,19 +305,28 @@ def validate_circle(points: Sequence[Point], cx: float, cy: float, r: float, tol
     lo2 = lo * lo if lo > 0.0 else 0.0
     hi2 = hi * hi
     n = len(points)
+    area2 = 0
     for i in range(n):
         x, y = points[i]
+        xb, yb = points[(i + 1) % n]
+        area2 += x * yb - xb * y
         dx = x - cx
         dy = y - cy
         d2 = dx * dx + dy * dy
         if d2 < lo2 or d2 > hi2:
             return False
-        xb, yb = points[(i + 1) % n]
         dx = (x + xb) * 0.5 - cx
         dy = (y + yb) * 0.5 - cy
         d2 = dx * dx + dy * dy
         if d2 < lo2 or d2 > hi2:
             return False
+    # Reject thin C-shaped sectors / star-shaped radial shells that satisfy
+    # radial bounds but enclose far less area than the claimed circle.
+    area = abs(area2) * 0.5
+    expected = math.pi * r * r
+    bound = 2.0 * math.pi * r * tol_eff + math.pi * tol_eff * tol_eff
+    if abs(area - expected) > bound:
+        return False
     return True
 
 

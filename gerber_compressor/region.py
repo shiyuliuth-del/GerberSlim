@@ -352,6 +352,10 @@ def _fast_region(
                         )
                 if rect is None:
                     rect = fit_axis_rectangle(list(pts4), tol_units)
+                    if rect is not None and not verify_rectangle(
+                        list(pts4), rect, tol_units
+                    )[0]:
+                        rect = None
                 if rect is not None:
                     if write_rectangle(writer, rect):
                         stats.contours += 1

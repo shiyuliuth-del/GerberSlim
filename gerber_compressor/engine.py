@@ -855,11 +855,8 @@ def process_chunk(
                                             {"residual": 0.0},
                                         )
                             if rect is not None:
-                                key_r = (
-                                    "R",
-                                    writer._aperture_decimal(rect.width),
-                                    writer._aperture_decimal(rect.height),
-                                    writer._aperture_context(),
+                                key_r = writer.rectangle_aperture_key(
+                                    rect.width, rect.height
                                 )
                                 if (key_r in writer._apertures
                                         or writer._next_aperture < writer._aperture_limit):

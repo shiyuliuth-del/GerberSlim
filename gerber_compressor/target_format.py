@@ -181,6 +181,89 @@ _CANON_LINE_FINDALL_RE = re.compile(
 )
 
 
+_CANON_HEADER_STRICT_RE = re.compile(
+    rb"^G36\*\r\nG01X(" + _CANON_COORD + rb")Y(" + _CANON_COORD
+    + rb")D02\*\r\n"
+)
+_CANON_SCAN_LINE_RE = re.compile(
+    rb"(?:(G0[23])|(G01))?X(" + _CANON_COORD + rb")Y(" + _CANON_COORD
+    + rb")(?:I(" + _CANON_IJ + rb")J(" + _CANON_IJ + rb"))?D01\*\r\n"
+)
+
+
+def _parse_canonical_region_block(block: bytes, need_sig: bool = True):
+    """Single-pass validator/parser for canonical CRLF custom regions.
+
+    Returns (start_x, start_y, final_mode, sig_bytes_or_None, has_arc) when
+    the block exactly matches the formatter's canonical grammar and passes
+    closure/zero-length/arc-radius checks; otherwise None.  This is the
+    quality-preserving replacement for fullmatch + findall + Python reloops.
+    """
+    hm = _CANON_HEADER_STRICT_RE.match(block)
+    if hm is None or not block.endswith(b"G37*\r\n"):
+        return None
+    start_x = int(hm.group(1))
+    start_y = int(hm.group(2))
+    cur_x, cur_y = start_x, start_y
+    mode = 1
+    sig = bytearray() if need_sig else None
+    has_arc = False
+    seg_count = 0
+    pos = hm.end()
+    body_end = len(block) - 6
+    if pos > body_end:
+        return None
+    for m in _CANON_SCAN_LINE_RE.finditer(block, pos, body_end):
+        if m.start() != pos:
+            return None
+        garc, g01, xs, ys, is_, js = m.groups()
+        if garc is not None:
+            if not is_ or not js:
+                return None
+            nx, ny = int(xs), int(ys)
+            io, jo = int(is_), int(js)
+            if io == 0 and jo == 0:
+                return None
+            r1sq = io * io + jo * jo
+            dx = nx - (cur_x + io)
+            dy = ny - (cur_y + jo)
+            r2sq = dx * dx + dy * dy
+            rd = r1sq - r2sq
+            rmin = r1sq if r1sq < r2sq else r2sq
+            if rd * rd > 36 * rmin:
+                if abs(math.sqrt(r1sq) - math.sqrt(r2sq)) > 3.0 + 1e-9:
+                    return None
+            mode = 2 if garc == b"G02" else 3
+            if sig is not None:
+                sig.append(mode)
+            has_arc = True
+            seg_count += 1
+        else:
+            if is_ or js:
+                return None  # I/J are illegal on straight segments
+            nx, ny = int(xs), int(ys)
+            if g01 is not None:
+                if mode == 1:
+                    return None  # formatter omits redundant G01
+            elif mode != 1:
+                return None  # straight after arc must be explicit G01
+            if nx == cur_x and ny == cur_y:
+                return None
+            mode = 1
+            if sig is not None:
+                sig.append(0)
+            seg_count += 1
+        cur_x, cur_y = nx, ny
+        pos = m.end()
+    if (pos != body_end or seg_count == 0
+            or cur_x != start_x or cur_y != start_y):
+        return None
+    if sig is not None and not has_arc:
+        return None
+    return (start_x, start_y, mode, bytes(sig) if sig is not None else None,
+            has_arc)
+
+
 def _split_region_statements(block: bytes) -> list[bytes]:
     """Split a raw region body into Gerber statement byte strings."""
     out: list[bytes] = []
@@ -462,6 +545,42 @@ _EXT_BLOCK_RE = re.compile(rb"(?s)%.*?%")
 _ADD_RE = re.compile(rb"^ADD(\d+)([A-Za-z_$.][A-Za-z0-9_$.]*)(?:,(.*))?$", re.I)
 
 
+def _iter_extended_blocks(data):
+    """Yield %...% blocks whose opening % starts a Gerber statement.
+
+    A literal '%' inside a G04 comment (for example ``G04 50% done*``) is
+    not a command delimiter; the previous regex paired it with the next
+    real extended block and corrupted header definition scanning.  Checking
+    the preceding non-whitespace byte (start of file, '*' or previous '%')
+    mirrors the statement reader and is also faster on multi-hundred-MB
+    intermediate files because bytes.find runs at C speed.
+    """
+    pos = 0
+    last_close = -1
+    ws = b" \t\r\n"
+    while True:
+        start = data.find(b"%", pos)
+        if start < 0:
+            return
+        q = start - 1
+        while q >= 0 and data[q] in ws:
+            q -= 1
+        boundary_ok = (
+            q < 0 or data[q] == 0x2a
+            or (data[q] == 0x25 and q == last_close)
+            or (start == 3 and data[:3] == b"\xef\xbb\xbf")
+        )
+        if not boundary_ok:
+            pos = start + 1
+            continue
+        end = data.find(b"%", start + 1)
+        if end < 0:
+            return
+        yield bytes(data[start:end + 1])
+        last_close = end
+        pos = end + 1
+
+
 def _split_params(raw: bytes) -> list[float]:
     try:
         return [float(x) for x in re.split(r"[Xx]", raw.decode("ascii")) if x != ""]
@@ -596,10 +715,10 @@ def _scan_definitions(
             raise TargetFormatError("中间 Gerber 为空")
         data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            for m in _EXT_BLOCK_RE.finditer(data):
+            for raw_block in _iter_extended_blocks(data):
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError()
-                raw = m.group(0).strip()
+                raw = raw_block.strip()
                 if not raw.startswith(b"%") or not raw.endswith(b"%"):
                     continue
                 inner = raw[1:-1]
@@ -875,10 +994,10 @@ def _scan_modern_header(path: str, profile: OutputProfile, cancel_event=None) ->
             raise TargetFormatError("中间 Gerber 为空")
         data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            for m in _EXT_BLOCK_RE.finditer(data):
+            for raw_block in _iter_extended_blocks(data):
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError()
-                raw = m.group(0).strip()
+                raw = raw_block.strip()
                 if not raw.startswith(b"%") or not raw.endswith(b"%"):
                     continue
                 inner = raw[1:-1]
@@ -2393,6 +2512,46 @@ class _Rewriter:
         # In single-quadrant mode start==end is a zero-degree (no-op) arc.
         return csx, csy, False
 
+    def _collapsed_arc_split(
+        self,
+        old_sx: int, old_sy: int, new_sx: int, new_sy: int,
+        csx: int, csy: int, cw: bool,
+    ):
+        """Split a non-full arc whose target endpoints quantise together.
+
+        Returns a list of two (start_target, end_target, center_target)
+        segments when the source arc has meaningful sweep and its midpoint
+        maps to a distinct target point; returns [] only for arcs genuinely
+        below the target grid resolution.  This prevents nearly-full large
+        arcs from being silently discarded.
+        """
+        r = math.hypot(old_sx - csx, old_sy - csy)
+        if r <= 0:
+            return []
+        a0 = math.atan2(old_sy - csy, old_sx - csx)
+        a1 = math.atan2(new_sy - csy, new_sx - csx)
+        if cw:
+            sweep = (a0 - a1) % (2.0 * math.pi)
+            direction = -1.0
+        else:
+            sweep = (a1 - a0) % (2.0 * math.pi)
+            direction = 1.0
+        if sweep <= 1e-12:
+            return []
+        amid = a0 + direction * sweep * 0.5
+        msx = int(round(csx + r * math.cos(amid)))
+        msy = int(round(csy + r * math.sin(amid)))
+        stx, sty = self._to_target(old_sx, "x"), self._to_target(old_sy, "y")
+        tx, ty = self._to_target(new_sx, "x"), self._to_target(new_sy, "y")
+        mtx, mty = self._to_target(msx, "x"), self._to_target(msy, "y")
+        if mtx == stx and mty == sty:
+            return []
+        cxt, cyt = self._to_target(csx, "x"), self._to_target(csy, "y")
+        return [
+            ((stx, sty), (mtx, mty), (cxt, cyt)),
+            ((mtx, mty), (tx, ty), (cxt, cyt)),
+        ]
+
     def _handle_draw(
         self,
         old_sx: int,
@@ -2423,8 +2582,17 @@ class _Rewriter:
                     old_sx, old_sy, new_sx, new_sy, i_off, j_off, cw
                 )
                 if not full and tx == stx and ty == sty:
-                    # Quantisation collapsed a tiny non-full arc; dropping it
-                    # avoids turning it into a spurious 360-degree circle.
+                    parts = self._collapsed_arc_split(
+                        old_sx, old_sy, new_sx, new_sy, csx, csy, cw
+                    )
+                    for _sp, _ep, _cp in parts:
+                        ncx, ncy = _tune_arc_center(
+                            _sp[0], _sp[1], _ep[0], _ep[1],
+                            _cp[0], _cp[1], 3 if self.custom else 10**9,
+                        )
+                        if ncx == _sp[0] and ncy == _sp[1]:
+                            ncx, ncy = _sp
+                        self._region_arc(_ep[0], _ep[1], ncx, ncy, cw)
                     self.src_x, self.src_y = new_sx, new_sy
                     self.src_last_op = 1
                     return
@@ -2476,6 +2644,24 @@ class _Rewriter:
                         old_sx, old_sy, new_sx, new_sy, i_off, j_off, cw
                     )
                     if not full and tx == stx and ty == sty:
+                        parts = self._collapsed_arc_split(
+                            old_sx, old_sy, new_sx, new_sy, csx, csy, cw
+                        )
+                        for _sp, _ep, _cp in parts:
+                            ncx, ncy = _tune_arc_center(
+                                _sp[0], _sp[1], _ep[0], _ep[1],
+                                _cp[0], _cp[1], 3,
+                            )
+                            if ncx == _sp[0] and ncy == _sp[1]:
+                                self._emit_custom_capsule_region(
+                                    _sp[0], _sp[1], _ep[0], _ep[1], diam
+                                )
+                            else:
+                                self._emit_custom_arc_stroke_region(
+                                    _sp[0], _sp[1], _ep[0], _ep[1],
+                                    ncx, ncy, cw, diam
+                                )
+                        self.out_x, self.out_y = tx, ty
                         self.src_x, self.src_y = new_sx, new_sy
                         self.src_last_op = 1
                         return
@@ -2514,6 +2700,31 @@ class _Rewriter:
                         old_sx, old_sy, new_sx, new_sy, i_off, j_off, cw
                     )
                     if not full and tx == stx and ty == sty:
+                        parts = self._collapsed_arc_split(
+                            old_sx, old_sy, new_sx, new_sy, csx, csy, cw
+                        )
+                        target_mode = 2 if cw else 3
+                        for _sp, _ep, _cp in parts:
+                            ncx, ncy = _tune_arc_center(
+                                _sp[0], _sp[1], _ep[0], _ep[1],
+                                _cp[0], _cp[1], 10**9,
+                            )
+                            io, jo = ncx - _sp[0], ncy - _sp[1]
+                            if io == 0 and jo == 0:
+                                if self.out_mode != 1:
+                                    self._write_out("G01*")
+                                    self.out_mode = 1
+                                if _ep[0] != self.out_x or _ep[1] != self.out_y:
+                                    self._write_out(f"X{_ep[0]}Y{_ep[1]}D01*")
+                            else:
+                                if self.out_mode != target_mode:
+                                    self._write_out("G02*" if cw else "G03*")
+                                    self.out_mode = target_mode
+                                self._write_out(
+                                    f"X{_ep[0]}Y{_ep[1]}I{io}J{jo}D01*"
+                                )
+                            self.out_x, self.out_y = _ep
+                        self.out_x, self.out_y = tx, ty
                         self.src_x, self.src_y = new_sx, new_sy
                         self.src_last_op = 1
                         return
@@ -2556,6 +2767,7 @@ class _Rewriter:
         if not pending:
             return
         b.pending = []
+        self._arc_pending_bytes -= sum(len(rec[2]) for rec in pending)
         ce = self.custom_emitter
         if ce is None:
             return
@@ -2563,7 +2775,6 @@ class _Rewriter:
             ce.ensure_region_header()
         for _ax, _ay, raw in pending:
             if raw:
-                self._arc_pending_bytes -= len(raw)
                 ce.write_raw(raw)
                 self.region_count += 1
 
@@ -3057,13 +3268,12 @@ class _Rewriter:
     def _fast_region_block_identity_canonical(self, block: bytes):
         """Fast path for input regions already in exact canonical custom form.
 
-        Validates the entire block with one C-level regex, then scans lines
-        with a vectorised findall parser to verify arc radii, reject zero
-        length/degenerate segments, and compute the arc topology signature.
-        If that signature is already disabled for arc macroization, the raw
-        block is emitted unchanged (the same bytes the line-by-line identity
-        path would rebuild).  Active macroization signatures, non-canonical
-        syntax, bad radii or edge cases return None and use the full path.
+        One contiguous regex pass validates syntax, bounds, arc radii,
+        closure and topology signature.  If the topology signature is already
+        disabled for arc macroization, the raw block is emitted unchanged
+        (the same bytes the line-by-line identity path would rebuild).
+        Active macroization signatures, non-canonical syntax, bad radii or
+        edge cases return None and use the full path.
         """
         if not self._arc_sig_disabled:
             return None
@@ -3074,69 +3284,19 @@ class _Rewriter:
         if tail not in (b"", b"\r\n"):
             return None
         out_bytes = b"G36*" + block[:idx + 4] + b"\r\n"
-        if _CANON_REGION_RE.fullmatch(out_bytes) is None:
+        parsed = _parse_canonical_region_block(out_bytes, need_sig=True)
+        if parsed is None:
             return None
-        hm = _CANON_HEADER_MATCH_RE.match(out_bytes)
-        if hm is None:
-            return None
-        start_x = int(hm.group(1))
-        start_y = int(hm.group(2))
-        header_end = hm.end()
-        body_end = len(out_bytes) - 6  # len("G37*\r\n")
-        cur_x, cur_y = start_x, start_y
-        sig = bytearray()
-        has_arc = False
-        last_arc = False
-        limit = _CUSTOM_COORD_LIMIT
-        for garc, arc_digit, xs, ys, is_, js in _CANON_LINE_FINDALL_RE.findall(
-            out_bytes, header_end, body_end
-        ):
-            nx = int(xs)
-            ny = int(ys)
-            if nx <= -limit or nx >= limit or ny <= -limit or ny >= limit:
-                return None
-            if garc:
-                if not is_ or not js:
-                    return None
-                io = int(is_)
-                jo = int(js)
-                if io == 0 and jo == 0:
-                    return None
-                r1sq = io * io + jo * jo
-                dx = nx - (cur_x + io)
-                dy = ny - (cur_y + jo)
-                r2sq = dx * dx + dy * dy
-                rd = r1sq - r2sq
-                rmin = r1sq if r1sq < r2sq else r2sq
-                if rd * rd > 36 * rmin:
-                    if abs(math.sqrt(r1sq) - math.sqrt(r2sq)) > 3.0 + 1e-9:
-                        return None  # arc centre needs _tune_arc_center
-                sig.append(2 if arc_digit == b"2" else 3)
-                has_arc = True
-                last_arc = True
-            else:
-                if is_ or js:
-                    return None
-                if nx == cur_x and ny == cur_y:
-                    return None  # identity path would drop a zero-length segment
-                sig.append(0)
-                last_arc = False
-            cur_x, cur_y = nx, ny
-        if not has_arc or cur_x != start_x or cur_y != start_y:
-            return None
-        # Count check: every D01 line in the region body must have been
-        # consumed by the parser (defensive against unexpected syntax).
-        if out_bytes.count(b"D01*", header_end, body_end) != len(sig):
-            return None
-        if bytes(sig) not in self._arc_sig_disabled:
+        start_x, start_y, final_mode, sig, _has_arc = parsed
+        if sig is None or sig not in self._arc_sig_disabled:
             return None
         ce = self.custom_emitter
         if not ce.layer_header_written:
             ce.ensure_region_header()
         ce.write_raw(out_bytes)
-        self.src_x, self.src_y = cur_x, cur_y
+        self.src_x, self.src_y = start_x, start_y
         self.src_last_op = 1
-        self.src_interp = (2 if sig[-1] == 2 else 3) if last_arc else 1
+        self.src_interp = final_mode
         self.out_point_defined = True
         self.region_point = (start_x, start_y)
         self.region_count += 1
@@ -3344,16 +3504,6 @@ class _Rewriter:
         per-statement path; the caller then replays the block through the
         normal loop.
         """
-        if b"%" in block or b"G04" in block or b"G36*" in block:
-            return False
-        idx = block.rfind(b"G37*")
-        if idx < 0:
-            return False
-        if block.count(b"D02*") != 1:
-            return False
-        body = block[:idx]
-        lines = body.split(b"\n")
-
         fmt = self.src_state.format
         key = (self.src_state.unit_mm, fmt.x_dec, fmt.y_dec)
         if key != self._scale_key:
@@ -3375,6 +3525,15 @@ class _Rewriter:
         id_xy, conv_x, conv_y = self._conv_xy
         if id_xy:
             return self._fast_region_block_identity(block)
+        if b"%" in block or b"G04" in block or b"G36*" in block:
+            return False
+        idx = block.rfind(b"G37*")
+        if idx < 0:
+            return False
+        if block.count(b"D02*") != 1:
+            return False
+        body = block[:idx]
+        lines = body.split(b"\n")
         limit = _CUSTOM_COORD_LIMIT
 
         start_sx = None
@@ -3487,11 +3646,46 @@ class _Rewriter:
                     continue
                 src_cx = cur_sx + io
                 src_cy = cur_sy + jo
-                # A non-full source arc can collapse to a single target point
-                # after coarse-grid rounding; drop it instead of emitting an
-                # illegal zero-length arc/360-degree full circle.
+                # Endpoints that quantise together can still represent a
+                # nearly-full arc; split at a representable midpoint instead
+                # of silently dropping it.  Truly sub-grid arcs collapse to
+                # an empty split list and are dropped as before.
                 if ((src_nx != cur_sx or src_ny != cur_sy)
                         and tx == cur_tx and ty == cur_ty):
+                    parts = self._collapsed_arc_split(
+                        cur_sx, cur_sy, src_nx, src_ny,
+                        src_cx, src_cy, g == 2,
+                    )
+                    if not parts:
+                        cur_sx, cur_sy = src_nx, src_ny
+                        src_mode = g
+                        pending_mode = None
+                        continue
+                    for _sp, _ep, _cp in parts:
+                        ncx, ncy = _tune_arc_center(
+                            _sp[0], _sp[1], _ep[0], _ep[1],
+                            _cp[0], _cp[1], 3,
+                        )
+                        tio = ncx - _sp[0]
+                        tjo = ncy - _sp[1]
+                        if tio == 0 and tjo == 0:
+                            if _ep[0] != _sp[0] or _ep[1] != _sp[1]:
+                                if out_mode == 1:
+                                    append(b"X%dY%dD01*\r\n" % _ep)
+                                else:
+                                    append(b"G01X%dY%dD01*\r\n" % _ep)
+                                out_mode = 1
+                                seg_pts.append(_ep)
+                                seg_infos.append(None)
+                        else:
+                            append(
+                                b"G0%dX%dY%dI%dJ%dD01*\r\n"
+                                % (g, _ep[0], _ep[1], tio, tjo)
+                            )
+                            seg_pts.append(_ep)
+                            seg_infos.append((ncx, ncy, g == 2))
+                            out_mode = g
+                        cur_tx, cur_ty = _ep
                     cur_sx, cur_sy = src_nx, src_ny
                     src_mode = g
                     pending_mode = None
@@ -3836,9 +4030,10 @@ class _Rewriter:
                             and hasattr(reader, "take_region_block")):
                         block = reader.take_region_block()
                         if block is not None:
-                            self.statements += block.count(b"*")
+                            block_stars = block.count(b"*")
+                            self.statements += block_stars
                             if self._fast_region_block(block):
-                                if self.statements & 0x3FF < block.count(b"*"):
+                                if self.statements & 0x3FF < block_stars:
                                     self._check_cancel()
                                     if self.progress_cb is not None:
                                         now = time.monotonic()
@@ -3941,7 +4136,12 @@ class _Rewriter:
                         elif g in (54, 55):
                             pass
                         elif g in (90, 91):
-                            self.src_notation = "A" if g == 90 else "I"
+                            notation = "A" if g == 90 else "I"
+                            if (self.src_notation != notation
+                                    or self.src_state.format.notation != notation):
+                                self.src_notation = notation
+                                self.src_state.format.notation = notation
+                                self._invalidate_scale()
                         elif g in (1, 2, 3):
                             pass
                         else:
@@ -4341,8 +4541,10 @@ def _iter_crlf_lines(f, total: int, cancel_event, progress_cb):
             continue
         part = buf[:cut + 1]
         buf = buf[cut + 1:]
-        probe = part.replace(b"\r\n", b"")
-        if b"\n" not in probe and b"\r" not in probe:
+        # Every newline is part of CRLF iff the three C-level byte counts
+        # match; this avoids allocating a multi-megabyte probe copy per chunk.
+        if (part.count(b"\r\n") == part.count(b"\r")
+                == part.count(b"\n")):
             # Valid CRLF chunk. part ends with \r\n.
             bodies = part[:-2].split(b"\r\n")
             for body in bodies:

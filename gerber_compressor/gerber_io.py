@@ -414,6 +414,10 @@ def apply_statement(p: ParsedStatement, state: GraphicsState) -> None:
         elif g == 71:
             state.unit_mm = 1.0
             state.unit_name = "MM"
+        elif g == 90:
+            state.format.notation = "A"
+        elif g == 91:
+            state.format.notation = "I"
 
     d = p.d
     op: Optional[int] = None

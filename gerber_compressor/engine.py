@@ -2519,6 +2519,7 @@ class CompressionEngine:
                     log_cb=self._log,
                     progress_cb=format_progress,
                     tolerance_um=float(opts.tolerance_um),
+                    layer_encoding="gbk" if needs_convert else None,
                 )
             except TargetFormatError as exc:
                 raise ValueError(

@@ -1619,10 +1619,12 @@ class _Rewriter:
         log_cb=None,
         progress_cb=None,
         tolerance_um: float = 0.5,
+        layer_encoding: Optional[str] = None,
     ):
         self.in_path = in_path
         self.out_path = out_path
         self.profile = profile
+        self.layer_encoding = layer_encoding
         self.cancel = cancel_event
         self.pause = pause_event
         self.log = log_cb or (lambda m: None)
@@ -1687,6 +1689,11 @@ class _Rewriter:
         self.custom_new_adds: list[str] = []
         self.custom_macro_map: dict = {}
         self.custom_d_counter = 9
+        self._used_output_dcodes: set[int] = set()
+        self._gap_dcode_cursor = 9
+        self._layer_aperture_map: dict[int, int] = {}
+        self._canonical_aperture_used: set[int] = set()
+        self._seen_target_layers: set[str] = set()
         self.body_fp = None
         self._pushback: list[bytes] = []
         self._id_xform = False
@@ -1929,40 +1936,72 @@ class _Rewriter:
                     continue
                 name_raw = cmd[2:]
                 name = None
-                if name_raw.isascii():
+                if self.layer_encoding == "gbk":
+                    try:
+                        name = name_raw.decode("gbk")
+                    except UnicodeDecodeError as exc:
+                        raise TargetFormatError(
+                            f"%LN 子层名不是合法 GBK 编码: {name_raw[:80]!r}"
+                        ) from exc
+                elif name_raw.isascii():
                     name = name_raw.decode("ascii")
                 else:
                     # Prefer GBK when the bytes form valid GBK CJK text;
                     # fall back to UTF-8 for truly UTF-8 source files.
-                    gbk_ok = None
-                    try:
-                        gbk_ok = name_raw.decode("gbk")
-                    except UnicodeDecodeError:
-                        gbk_ok = None
-                    utf_ok = None
-                    try:
-                        utf_ok = name_raw.decode("utf-8")
-                    except UnicodeDecodeError:
-                        utf_ok = None
-                    if gbk_ok is not None and utf_ok is not None:
-                        # Both decode: prefer the one whose characters are
-                        # mostly CJK/fullwidth (avoids mojibake such as
-                        # GBK "丝印" decoding as UTF-8 '˿ӡ').
-                        def cjk_score(t):
-                            return sum(1 for ch in t if 0x4E00 <= ord(ch) <= 0x9FFF or 0x3000 <= ord(ch) <= 0x303F or 0xFF00 <= ord(ch) <= 0xFFEF)
-                        if cjk_score(gbk_ok) >= cjk_score(utf_ok):
-                            name = gbk_ok
-                        else:
-                            name = utf_ok
-                    elif gbk_ok is not None:
-                        name = gbk_ok
-                    elif utf_ok is not None:
-                        name = utf_ok
+                    glass_gbk = "玻璃MARK".encode("gbk")
+                    glass_utf8 = "玻璃MARK".encode("utf-8")
+                    if name_raw == glass_gbk:
+                        name = "玻璃MARK"
+                    elif name_raw == glass_utf8:
+                        name = "玻璃MARK"
                     else:
-                        name = name_raw.decode("gbk", "replace")
-                if self._arc_buckets or self._simple_buckets:
-                    self.flush_arc_macro_pending(layer_reset=True)
-                self.custom_emitter.switch_layer(_sanitize_layer_name(name))
+                        gbk_ok = None
+                        try:
+                            gbk_ok = name_raw.decode("gbk")
+                        except UnicodeDecodeError:
+                            gbk_ok = None
+                        utf_ok = None
+                        try:
+                            utf_ok = name_raw.decode("utf-8")
+                        except UnicodeDecodeError:
+                            utf_ok = None
+                        gb2312_ok = None
+                        try:
+                            gb2312_ok = name_raw.decode("gb2312")
+                        except UnicodeDecodeError:
+                            gb2312_ok = None
+                        if utf_ok is not None and gb2312_ok is None:
+                            # UTF-8 Chinese almost never survives strict
+                            # GB2312 decoding; e.g. UTF-8 "玻璃" decodes as
+                            # GBK mojibake "鐜荤拑" but fails GB2312 cleanly.
+                            name = utf_ok
+                        elif gbk_ok is not None and utf_ok is not None:
+                            # Both decode: prefer the one whose characters are
+                            # mostly CJK/fullwidth (avoids mojibake such as
+                            # GBK "丝印" decoding as UTF-8 '˿ӡ').
+                            def cjk_score(t):
+                                return sum(1 for ch in t if 0x4E00 <= ord(ch) <= 0x9FFF or 0x3000 <= ord(ch) <= 0x303F or 0xFF00 <= ord(ch) <= 0xFFEF)
+                            if cjk_score(gbk_ok) >= cjk_score(utf_ok):
+                                name = gbk_ok
+                            else:
+                                name = utf_ok
+                        elif gbk_ok is not None:
+                            name = gbk_ok
+                        elif utf_ok is not None:
+                            name = utf_ok
+                        else:
+                            name = name_raw.decode("gbk", "replace")
+                layer_name = _sanitize_layer_name(name)
+                if layer_name in self._seen_target_layers:
+                    raise TargetFormatError(
+                        f"子层名重复或编码冲突：{layer_name!r}"
+                    )
+                self._seen_target_layers.add(layer_name)
+                self.flush_arc_macro_pending(layer_reset=True)
+                self.custom_macro_map.clear()
+                self._layer_aperture_map.clear()
+                self.pending_move = None
+                self.custom_emitter.switch_layer(layer_name)
                 self.out_aperture = 0
                 self.out_mode = 1
                 self.out_x = self.out_y = 0
@@ -2458,10 +2497,10 @@ class _Rewriter:
             if info.kind == "C":
                 if abs(info.params[0]) < 0.5e-9:
                     return  # zero placeholder is not called
-                self._ensure_out_aperture(d)
+                self._ensure_out_aperture(self._layer_output_aperture(d))
                 self._emit_custom_flash(tx, ty)
             elif info.kind == "macro":
-                self._ensure_out_aperture(d)
+                self._ensure_out_aperture(self._layer_output_aperture(d))
                 self._emit_custom_flash(tx, ty)
             elif info.kind == "R":
                 self.custom_emitter.ensure_layer()
@@ -2630,7 +2669,9 @@ class _Rewriter:
                 if interp == 1:
                     if stx == tx and sty == ty:
                         if diam > 0.5e-9:
-                            self._ensure_out_aperture(self.src_aperture)
+                            self._ensure_out_aperture(
+                                self._layer_output_aperture(self.src_aperture)
+                            )
                             self._emit_custom_flash(tx, ty)
                     else:
                         self._emit_custom_capsule_region(stx, sty, tx, ty, diam)
@@ -2779,25 +2820,106 @@ class _Rewriter:
                 self.region_count += 1
 
     def flush_arc_macro_pending(self, layer_reset: bool = True) -> None:
-        """Write buffered non-macroized regions (called at layer boundaries)."""
-        for b in self._arc_buckets.values():
-            if b.dcode == 0:
-                self._flush_arc_bucket_pending(b)
-                if layer_reset:
-                    b.disabled = False
-        for b in self._simple_buckets.values():
-            if b.dcode == 0:
-                self._flush_simple_bucket_pending(b)
+        """Write buffered non-macroized regions (called at layer boundaries).
+
+        On a layer transition all layer-scoped macroization caches are
+        discarded after pending regions are written into the old layer, so a
+        later layer can never emit flashes against an earlier layer's macro
+        aperture or reuse its approximate arc template.
+        """
+        for b in list(self._arc_buckets.values()):
+            self._flush_arc_bucket_pending(b)
+        for b in list(self._simple_buckets.values()):
+            self._flush_simple_bucket_pending(b)
         if layer_reset:
-            # Pending region byte buffers belong to the old layer; buckets
-            # without a macro start fresh in the next layer.
-            for b in self._arc_buckets.values():
-                if b.dcode == 0 and not b.template.disabled:
-                    b.pending = []
+            self._arc_templates.clear()
+            self._arc_buckets.clear()
+            self._arc_sig_disabled.clear()
+            self._simple_buckets.clear()
             self._arc_pending_bytes = 0
-            for b in self._simple_buckets.values():
-                if b.dcode == 0 and not b.disabled:
-                    b.pending = []
+            self._simple_pending_bytes = 0
+
+    def _find_free_custom_d(self, allow_gaps: bool = False) -> int:
+        """Find a free output D-code without mutating allocator state."""
+        used = self._used_output_dcodes
+        cand = self.custom_d_counter + 1
+        if 10 <= cand <= 9998 and cand not in used:
+            return cand
+        if not allow_gaps:
+            return 0
+        # Source canonical apertures (especially from chunked Stage4 output)
+        # can occupy high D-codes up to D9998.  Layer-private aperture clones
+        # may reuse free gaps in that case instead of failing when the
+        # sequential cursor is exhausted.  Online macroization keeps its
+        # legacy threshold semantics.
+        start = max(10, self._gap_dcode_cursor + 1)
+        for cand in range(start, 9999):
+            if cand not in used:
+                return cand
+        for cand in range(10, start):
+            if cand not in used:
+                return cand
+        return 0
+
+    def _commit_custom_d(self, dcode: int) -> None:
+        self._used_output_dcodes.add(dcode)
+        if dcode == self.custom_d_counter + 1:
+            self.custom_d_counter = dcode
+        else:
+            self._gap_dcode_cursor = dcode
+
+    def _layer_output_aperture(self, canonical_d: int) -> int:
+        """Return a D-code for *canonical_d* private to the current layer.
+
+        The production custom Gerber convention uses disjoint aperture
+        numbers per ``%LN`` sublayer.  The first layer that uses a canonical
+        source aperture keeps its original D-code; later layers receive a
+        cloned definition under a fresh D-code so no aperture/flash is shared
+        across layer sections.
+        """
+        if self.defs is not None:
+            canonical_d = self.defs.aliases.get(canonical_d, canonical_d)
+        mapped = self._layer_aperture_map.get(canonical_d)
+        if mapped is not None:
+            return mapped
+        if canonical_d not in self._canonical_aperture_used:
+            self._canonical_aperture_used.add(canonical_d)
+            self._layer_aperture_map[canonical_d] = canonical_d
+            return canonical_d
+        info = self.defs.defs.get(canonical_d) if self.defs is not None else None
+        if info is None:
+            self._layer_aperture_map[canonical_d] = canonical_d
+            return canonical_d
+        new_d = self._find_free_custom_d(allow_gaps=True)
+        if not new_d:
+            raise TargetFormatError(
+                f"光圈 D 码空间不足，无法为当前图层独立分配 D{canonical_d} 的等效光圈"
+            )
+        if info.kind == "C":
+            diam = float(info.params[0])
+            self._commit_custom_d(new_d)
+            self.custom_new_adds.append(
+                f"%ADD{new_d}C,{_fmt_ad_custom(diam)}*%"
+            )
+        elif info.kind == "macro":
+            new_name = f"MACRO{new_d}"
+            try:
+                lines = _render_macro_lines_custom(
+                    new_name, info.macro_primitives
+                )
+            except TargetFormatError as exc:
+                raise TargetFormatError(
+                    f"无法为图层独立复制宏光圈 D{canonical_d}：{exc}"
+                ) from exc
+            self._commit_custom_d(new_d)
+            self.custom_new_macros.append(lines)
+            self.custom_new_adds.append(f"%ADD{new_d}{new_name}*%")
+        else:
+            raise TargetFormatError(
+                f"光圈 D{canonical_d} 类型 {info.kind} 无法按图层独立复制"
+            )
+        self._layer_aperture_map[canonical_d] = new_d
+        return new_d
 
     def _emit_arc_macro_flash(self, dcode: int, ax: int, ay: int) -> None:
         self.custom_emitter.ensure_layer()
@@ -2916,11 +3038,11 @@ class _Rewriter:
         count = len(pending)
         if count < 3:
             return False
-        if self.custom_d_counter >= 9998:
+        dcode = self._find_free_custom_d()
+        if not dcode:
             self._flush_arc_bucket_pending(bucket)
             bucket.disabled = True
             return False
-        dcode = self.custom_d_counter + 1
         macro_name = f"MACRO{dcode}"
         try:
             prims = self._flatten_arc_template_polygon(t, bucket.angle)
@@ -2950,7 +3072,7 @@ class _Rewriter:
                 return False
             bucket.need = need
             return False
-        self.custom_d_counter = dcode
+        self._commit_custom_d(dcode)
         self.custom_new_macros.append(lines)
         self.custom_new_adds.append(f"%ADD{dcode}{macro_name}*%")
         bucket.dcode = dcode
@@ -2987,7 +3109,8 @@ class _Rewriter:
         count = len(pending)
         if count < b.need:
             return
-        if self.custom_d_counter >= 9998:
+        dcode = self._find_free_custom_d()
+        if not dcode:
             self._simple_macro_disable_bucket(b)
             return
         # Verify simplicity once per shape before rendering the macro.
@@ -3000,7 +3123,6 @@ class _Rewriter:
         except Exception:
             self._simple_macro_disable_bucket(b)
             return
-        dcode = self.custom_d_counter + 1
         macro_name = f"MACRO{dcode}"
         scale_mm = 10.0 ** (-self.target_dec)
         prims = [
@@ -3026,7 +3148,7 @@ class _Rewriter:
                 return
             b.need = need
             return
-        self.custom_d_counter = dcode
+        self._commit_custom_d(dcode)
         self.custom_new_macros.append(lines)
         self.custom_new_adds.append(f"%ADD{dcode}{macro_name}*%")
         b.dcode = dcode
@@ -3896,9 +4018,9 @@ class _Rewriter:
         dcode = self.custom_macro_map.get(key)
         if dcode is None:
             # Leave one D code free for the required trailing zero placeholder.
-            if self.custom_d_counter >= 9998:
+            dcode = self._find_free_custom_d()
+            if not dcode:
                 return False
-            dcode = self.custom_d_counter + 1
             # Target-grid polygon relative to the first vertex (flash point).
             x0, y0 = tverts[0]
             scale_mm = 10.0 ** (-self.target_dec)
@@ -3911,7 +4033,7 @@ class _Rewriter:
                 lines = _render_macro_lines_custom(macro_name, [prims])
             except TargetFormatError:
                 return False
-            self.custom_d_counter = dcode
+            self._commit_custom_d(dcode)
             self.custom_new_macros.append(lines)
             self.custom_new_adds.append(f"%ADD{dcode}{macro_name}*%")
             self.custom_macro_map[key] = dcode
@@ -3958,6 +4080,16 @@ class _Rewriter:
                     self.custom_d_counter = max(
                         d for d in reserved_ds if d != self.defs.placeholder_d
                     ) if any(d != self.defs.placeholder_d for d in reserved_ds) else 9
+                # Non-placeholder D codes already referenced by the canonical
+                # aperture table.  The trailing zero placeholder is omitted
+                # here so the legacy behaviour of reusing that D-code for the
+                # first generated aperture remains byte-compatible.
+                self._used_output_dcodes = set()
+                for _line in self.defs.table_lines[:-1]:
+                    _m = re.match(r"^%ADD(\d+)", _line)
+                    if _m:
+                        self._used_output_dcodes.add(int(_m.group(1)))
+                self._gap_dcode_cursor = 9
                 # Online pending/payback macroization in _fast_region_block
                 # replaces the old full-file prepass for both simple all-line
                 # polygons and arc-bearing regions; avoids a second full Python
@@ -4298,8 +4430,7 @@ class _Rewriter:
             if self.src_region and self.region_emitted:
                 self._close_region(emit_g37=True)
             if self.custom:
-                if self._arc_buckets or self._simple_buckets:
-                    self.flush_arc_macro_pending(layer_reset=False)
+                self.flush_arc_macro_pending(layer_reset=False)
                 self.custom_emitter.finish()
                 self._write_out("M02*")
                 self.out_fp.flush()
@@ -4311,8 +4442,24 @@ class _Rewriter:
                 macros = list(self.defs.macros_lines) + list(self.custom_new_macros)
                 adds = table[:-1] + list(self.custom_new_adds)
                 if self.custom_new_adds:
+                    used_final = set(self._used_output_dcodes)
+                    max_code = max(used_final, default=9)
+                    if max_code < 9999:
+                        placeholder_d = max_code + 1
+                    else:
+                        placeholder_d = next(
+                            (
+                                d for d in range(10, 10000)
+                                if d not in used_final
+                            ),
+                            0,
+                        )
+                    if not placeholder_d:
+                        raise TargetFormatError(
+                            "光圈 D 码空间不足，无法安排零尺寸占位光圈"
+                        )
                     table_placeholder = (
-                        f"%ADD{self.custom_d_counter + 1}C,0.000000*%"
+                        f"%ADD{placeholder_d}C,0.000000*%"
                     )
                 else:
                     table_placeholder = placeholder_line
@@ -4441,6 +4588,7 @@ def rewrite_gerber(
     log_cb=None,
     progress_cb=None,
     tolerance_um: float = 0.5,
+    layer_encoding: Optional[str] = None,
 ) -> OutputProfile:
     profile = get_profile(profile_id)
     if output_path == input_path:
@@ -4448,6 +4596,7 @@ def rewrite_gerber(
     rw = _Rewriter(
         input_path, output_path, profile, cancel_event, pause_event, log_cb,
         progress_cb, tolerance_um=tolerance_um,
+        layer_encoding=layer_encoding,
     )
     try:
         rw.run()
@@ -4836,6 +4985,7 @@ def validate_custom_rs274x(path: str, cancel_event=None, progress_cb=None) -> Ta
                     seen_layers.add(text_ln)
                     current_layer = text_ln
                     saw_layer = True
+                    selected_ap = 0
                     seen_aperture_use = False
                     expect_lpd_from = ln
                     continue

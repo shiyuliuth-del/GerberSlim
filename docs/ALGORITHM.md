@@ -260,7 +260,11 @@ RDP 的迭代实现使用点到线段距离平方，阈值 `tol²`。关闭环�
      同桶待宏化数量达到 3～64 次的自适应回本阈值后输出 `%ADD<D>` 与分组 Flash；
      未达阈值、未回本、超容差或 D 码不足时把缓存区域原样写回；跨 `%LN` 子层
      前先冲刷未宏化区域，保证“区域在 Flash 之前”的顺序约束。
-6. **GDS/OAS 多层 Gerber 合并（V21）**：
+6. **多层合并的图层隔离（V22）**：
+   - 每个 `%LN` 图层使用互不重叠的光圈 D 码：首个使用某 canonical 光圈的图层保留原 D 码，其余图层通过统一 D 码分配器克隆 `%ADD<new>C` 或 `%ADD<new>MACRO<new>`（宏定义同步生成）；分配器保持单层既有顺序，优先复用空闲间隙并在耗尽时明确报错。
+   - `%LN` 切换时先把 pending 区域写回旧层，再清空 `_arc_templates`/`_arc_buckets`/`_arc_sig_disabled`/`_simple_buckets`/pending 计数/`custom_macro_map` 与层内光圈映射，避免后续层复用前一层的宏或近似模板。
+   - GDS/OAS 转换合并输入显式指定 GBK 解码；重复净化层名不再静默合并；校验器在每个 `%LN` 处重置 `selected_ap`。
+7. **GDS/OAS 多层 Gerber 合并（V21）**：
    - GUI 层表“多层Gerber”默认勾选；选中层（表格顺序/JSON 显式顺序）由
      `converter._convert_named_layers` 逐层调用单层转换，立即以
      `%LN<目标名称>*%` + `%LPD*%` 子层头复制到同一临时输出并删除层临时体，
@@ -270,7 +274,7 @@ RDP 的迭代实现使用点到线段距离平方，阈值 `tol²`。关闭环�
    - 目标自定义格式化器按输入 `%LN` 切换子层并保持区域先于 Flash；若用户层名
      恰为 `玻璃MARK` 则复用其几何，否则在末尾自动追加空 `玻璃MARK` 子层。
      多选层合并不支持 X2/X3（GUI/自动配置/引擎均拒绝）。
-7. **进度与用时反馈**：
+8. **进度与用时反馈**：
    - 引擎压缩阶段立即发出初始 progress，之后每 0.5 s 心跳发送分块
      `chunks_total/chunks_submitted/chunks_ready/in_flight/waiting_chunk/elapsed_s`；
      提交循环与 `drain_ready()` 交错，避免先填满队列再汇报；慢分块时每 5 s 写

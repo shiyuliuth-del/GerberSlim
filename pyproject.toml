@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gerberslim"
-version = "21.0.0"
+version = "22.0.0"
 description = "Streaming polygon-to-arc/D-code compressor for very large Gerber files"
 readme = "README.md"
 requires-python = ">=3.10"

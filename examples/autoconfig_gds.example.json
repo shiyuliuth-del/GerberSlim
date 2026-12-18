@@ -5,6 +5,8 @@
     "1": "layout_L1.gbr",
     "2": "layout_L2.gbr"
   },
+  "output": "layout_combined.gbr",
+  "multi_layer": true,
   "output_format": "custom",
   "tolerance_um": 0.5,
   "workers": 0,

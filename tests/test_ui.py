@@ -82,9 +82,11 @@ class MainWindowLayerTableTests(unittest.TestCase):
             self.assertEqual(w.gds_table.item(1, 1).text(), "5")
             edit0 = w.gds_table.cellWidget(0, 3)
             edit1 = w.gds_table.cellWidget(1, 3)
-            self.assertEqual(edit0.text(), "example_input_L2.gbr")
-            self.assertEqual(edit1.text(), "example_input_L5.gbr")
+            self.assertEqual(edit0.text(), "example_input_L2")
+            self.assertEqual(edit1.text(), "example_input_L5")
             self.assertTrue(w.gds_table.item(0, 0).checkState())
+            self.assertTrue(w.chk_multi_layer.isChecked())
+            self.assertEqual(w.chk_multi_layer.text(), "多层Gerber")
             w._append_log("测试日志")
             last = w.log_view.toPlainText().splitlines()[-1]
             self.assertRegex(last, r"^\[\d{2}:\d{2}\] 测试日志$")
@@ -143,16 +145,25 @@ class MainWindowLayerTableTests(unittest.TestCase):
             # avoid touching network/model loader by calling the done handler
             w = MainWindow()
             try:
+                w.input_edit.setText(str(inp))
                 w._layer_path = str(inp)
                 w._layer_generation = 3
                 w._on_layers_done(str(inp), 3, [(2, 5), (7, 9)])
                 edit = w.gds_table.cellWidget(0, 3)
-                self.assertEqual(edit.text(), "design_L2.gbr")
+                self.assertEqual(edit.text(), "design_L2")
                 self.assertNotIn(td, edit.text())
+                self.assertNotIn(".gbr", edit.text())
+                # Default 多层Gerber: both checked layers combine into one file.
+                self.assertTrue(w.chk_multi_layer.isChecked())
                 jobs = w._collect_gds_jobs(Options(), str(inp))
                 self.assertIsNotNone(jobs)
-                self.assertEqual(jobs[0][1], str(inp.parent / "design_L2.gbr"))
-                self.assertEqual(jobs[1][1], str(inp.parent / "design_L7.gbr"))
+                self.assertEqual(len(jobs), 1)
+                self.assertEqual(jobs[0][1], str(inp.parent / "design_compressed.gbr"))
+                self.assertEqual(
+                    jobs[0][2].gds_layer_names,
+                    ((2, "design_L2"), (7, "design_L7")),
+                )
+                self.assertIsNone(jobs[0][3])
                 # Paths are rejected; only a file name is accepted.
                 edit.setText("/tmp/elsewhere.gbr")
                 with mock.patch.object(QMessageBox, "warning") as warn:
@@ -160,7 +171,23 @@ class MainWindowLayerTableTests(unittest.TestCase):
                     self.assertTrue(warn.called)
                 edit.setText("custom_name")
                 jobs = w._collect_gds_jobs(Options(), str(inp))
-                self.assertEqual(jobs[0][1], str(inp.parent / "custom_name.gbr"))
+                self.assertEqual(
+                    jobs[0][2].gds_layer_names,
+                    ((2, "custom_name"), (7, "design_L7")),
+                )
+                # Unchecked 多层Gerber keeps one output per selected layer.
+                w.chk_multi_layer.setChecked(False)
+                jobs = w._collect_gds_jobs(Options(), str(inp))
+                self.assertIsNotNone(jobs)
+                self.assertEqual(
+                    [job[1] for job in jobs],
+                    [str(inp.parent / "custom_name.gbr"),
+                     str(inp.parent / "design_L7.gbr")],
+                )
+                # Editing a cell strips a typed .gbr suffix immediately.
+                edit.setText("typed_name.gbr")
+                edit.editingFinished.emit()
+                self.assertEqual(edit.text(), "typed_name")
             finally:
                 w.close()
 

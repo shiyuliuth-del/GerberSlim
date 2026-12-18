@@ -19,6 +19,8 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from .layer_spec import LayerSpecError, normalize_layer_specs
+
 
 class ConversionError(RuntimeError):
     pass
@@ -322,17 +324,216 @@ def _polygon_points(poly, xf, ox: float = 0.0, oy: float = 0.0):
     return xy
 
 
-def _path_points(path, xf, ox: float = 0.0, oy: float = 0.0):
+def _path_polygons(path):
     try:
-        polys = path.to_polygons()
-    except Exception:
+        return path.to_polygons()
+    except Exception as exc:
+        if _looks_memory_error(exc):
+            raise ConversionError(f"GDS/OAS 路径多边形化失败：{exc}") from exc
         return []
+
+
+def _path_points(path, xf, ox: float = 0.0, oy: float = 0.0):
+    polys = _path_polygons(path)
     out = []
     for poly in polys:
         pts = _polygon_points(poly, xf, ox, oy)
         if pts is not None:
             out.append((pts, poly.layer, poly.datatype))
     return out
+
+
+def _convert_named_layers(
+    input_path: str,
+    output_path: str,
+    layer_names,
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[dict], None]] = None,
+    cancel_event=None,
+    keep_library: bool = False,
+    pause_event=None,
+) -> dict:
+    """Convert selected GDS/OAS layers into one multi-``%LN`` Gerber file.
+
+    Each layer is converted with the proven single-layer path into one
+    temporary body file, then immediately copied into the combined stream under
+    a ``%LN<name>*%`` + ``%LPD*%`` sublayer header before being deleted.  The
+    combined file shares one header/aperture table; geometry stays bounded in
+    memory and temporary disk usage stays close to one layer plus the output.
+    """
+    log = log_cb or (lambda message: None)
+    progress = progress_cb or (lambda event: None)
+
+    try:
+        specs = normalize_layer_specs(layer_names)
+    except LayerSpecError as exc:
+        raise ConversionError(str(exc)) from exc
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise ConversionCancelled()
+    parent = os.path.dirname(os.path.abspath(output_path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    combined_tmp = output_path + ".combined.tmp"
+    pending_layer_paths: list[str] = []
+    total_polygons = 0
+    total_points = 0
+    total_skipped = 0
+    first_info: dict = {}
+    layer_summaries: list[dict] = []
+    read_chunk = 4 << 20
+
+    safe_name = _safe_comment_name(os.path.basename(input_path))
+    header = (
+        f"G04 GerberSlim GDS/OAS conversion of {safe_name}*\n"
+        "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\n"
+        "%ADD10C,0.001*%\nG54D10*\nG75*\nG01*\n"
+    ).encode("ascii")
+
+    try:
+        with open(combined_tmp, "wb") as out:
+            out.write(header)
+            for index, (layer, name) in enumerate(specs):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ConversionCancelled()
+                _wait_pause_or_cancel(0.0, cancel_event, pause_event)
+                layer_path = output_path + f".layer{index}.tmp"
+                pending_layer_paths.append(layer_path)
+                log(f"转换图层 {layer} → %LN{name}*%")
+                base_polygons = total_polygons
+                base_points = total_points
+
+                def layer_progress(event, bp=base_polygons, bpts=base_points):
+                    if event.get("done"):
+                        return
+                    progress({
+                        "stage": "convert",
+                        "polygons": bp + int(event.get("polygons", 0)),
+                        "points": bpts + int(event.get("points", 0)),
+                    })
+
+                try:
+                    info = convert_to_gerber(
+                        input_path,
+                        layer_path,
+                        log_cb=None,
+                        progress_cb=layer_progress,
+                        cancel_event=cancel_event,
+                        layers={layer},
+                        keep_library=True,
+                        pause_event=pause_event,
+                    )
+                except ConversionCancelled:
+                    raise
+                except ConversionError as exc:
+                    raise ConversionError(
+                        f"图层 {layer} 转换失败：{exc}"
+                    ) from exc
+                if not first_info:
+                    first_info = dict(info)
+                layer_polygons = int(info.get("polygons", 0))
+                total_polygons += layer_polygons
+                total_points += int(info.get("points", 0))
+                total_skipped += int(info.get("skipped", 0))
+
+                try:
+                    name_bytes = name.encode("gbk")
+                except UnicodeEncodeError as exc:
+                    raise ConversionError(
+                        f"图层 {layer} 名称无法用 GBK 编码：{name!r}"
+                    ) from exc
+                out.write(b"%LN" + name_bytes + b"*%\n%LPD*%\n")
+                with open(layer_path, "rb") as fin:
+                    header_done = False
+                    while True:
+                        line = fin.readline()
+                        if not line:
+                            break
+                        if line.rstrip(b"\r\n") == b"G01*":
+                            header_done = True
+                            break
+                    if not header_done:
+                        raise ConversionError("临时图层 Gerber 缺少头部")
+                    data_start = fin.tell()
+                    layer_size = os.path.getsize(layer_path)
+                    tail_start = max(0, layer_size - 16)
+                    fin.seek(tail_start)
+                    tail = fin.read()
+                    body_end = None
+                    for ending in (b"M02*\r\n", b"M02*\n", b"M02*"):
+                        if tail.endswith(ending):
+                            body_end = layer_size - len(ending)
+                            break
+                    if body_end is None or body_end < data_start:
+                        raise ConversionError("临时图层 Gerber 缺少结束指令")
+                    fin.seek(data_start)
+                    remaining = body_end - data_start
+                    while remaining > 0:
+                        _wait_pause_or_cancel(0.0, cancel_event, pause_event)
+                        chunk = fin.read(min(read_chunk, remaining))
+                        if not chunk:
+                            raise ConversionError("临时图层 Gerber 读取不完整")
+                        out.write(chunk)
+                        remaining -= len(chunk)
+                try:
+                    os.unlink(layer_path)
+                except OSError:
+                    pass
+                else:
+                    try:
+                        pending_layer_paths.remove(layer_path)
+                    except ValueError:
+                        pass
+                layer_summaries.append({"layer": layer, "name": name})
+                progress({
+                    "stage": "convert",
+                    "polygons": total_polygons,
+                    "points": total_points,
+                })
+                log(
+                    f"图层 {layer}（{name}）转换完成："
+                    f"{layer_polygons:,} 个多边形"
+                )
+            out.write(b"M02*\n")
+        if cancel_event is not None and cancel_event.is_set():
+            raise ConversionCancelled()
+        os.replace(combined_tmp, output_path)
+    except BaseException:
+        try:
+            if os.path.exists(combined_tmp):
+                os.unlink(combined_tmp)
+        except OSError:
+            pass
+        if not keep_library:
+            clear_library_cache()
+        raise
+    finally:
+        for layer_path in pending_layer_paths:
+            try:
+                if os.path.exists(layer_path):
+                    os.unlink(layer_path)
+            except OSError:
+                pass
+    out_size = os.path.getsize(output_path)
+    if not keep_library:
+        clear_library_cache()
+    layer_names_text = "、".join(name for _, name in specs)
+    log(
+        f"多图层转换完成：{len(specs)} 层（{layer_names_text}）· "
+        f"{total_polygons:,} 个多边形 · {total_points:,} 点 · "
+        f"{out_size / 1e6:.2f} MB"
+    )
+    progress({
+        "stage": "convert", "polygons": total_polygons, "points": total_points,
+        "done": True, "output_size": out_size,
+    })
+    return {
+        "polygons": total_polygons,
+        "points": total_points,
+        "skipped": total_skipped,
+        "output_size": out_size,
+        "top_cell": first_info.get("top_cell", ""),
+        "layers": layer_summaries,
+    }
 
 
 def convert_to_gerber(
@@ -344,11 +545,22 @@ def convert_to_gerber(
     layers: Optional[set[int]] = None,
     keep_library: bool = False,
     pause_event=None,
+    layer_names=None,
 ) -> dict:
     """Convert *input_path* (GDSII or OASIS) to a region Gerber file.
 
     Returns a small statistics dictionary.  The file is written atomically.
+    When *layer_names* is given as an ordered sequence of ``(layer, name)``
+    pairs, all listed layers are written into one Gerber file as ``%LN<name>``
+    sublayers (shared header/aperture table).
     """
+    if layer_names is not None:
+        return _convert_named_layers(
+            input_path, output_path, layer_names,
+            log_cb=log_cb, progress_cb=progress_cb,
+            cancel_event=cancel_event, keep_library=keep_library,
+            pause_event=pause_event,
+        )
     log = log_cb or (lambda message: None)
     progress = progress_cb or (lambda event: None)
 
@@ -525,6 +737,7 @@ def convert_to_gerber(
         flush_buffer()
 
     def walk(cell, xf, depth: int) -> None:
+        nonlocal skipped
         if cell.name in path:
             raise ConversionError(f"GDS 层次存在循环引用：{cell.name}")
         if depth > 512:
@@ -579,10 +792,7 @@ def convert_to_gerber(
                 else:
                     # Tessellate the stroked path once, then reuse the
                     # polygons for every repetition offset.
-                    try:
-                        base_polys = gpath.to_polygons()
-                    except Exception:
-                        base_polys = []
+                    base_polys = _path_polygons(gpath)
                     for ox, oy in _iter_offsets(rep):
                         if cancelled():
                             raise ConversionCancelled()
@@ -642,6 +852,8 @@ def convert_to_gerber(
             f.write("M02*\n")
         if cancelled():
             raise ConversionCancelled()
+        if total_polygons == 0:
+            raise ConversionError("所选 GDS/OAS 层没有可转换的图形")
         os.replace(tmp, output_path)
     except BaseException:
         try:
@@ -652,12 +864,6 @@ def convert_to_gerber(
         clear_library_cache()
         raise
 
-    if total_polygons == 0:
-        try:
-            os.unlink(output_path)
-        except OSError:
-            pass
-        raise ConversionError("所选 GDS/OAS 层没有可转换的图形")
     out_size = os.path.getsize(output_path)
     if not keep_library:
         clear_library_cache()

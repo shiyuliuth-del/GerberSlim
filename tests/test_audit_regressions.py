@@ -639,7 +639,8 @@ class UIAuditTests(unittest.TestCase):
                     self.assertIsNone(w._collect_gds_jobs(Options(), str(inp)))
                     self.assertTrue(crit.called)
                 # A layer output colliding with another layer's derived
-                # _converted.gbr path is rejected.
+                # _converted.gbr path is rejected in per-layer mode.
+                w.chk_multi_layer.setChecked(False)
                 e0.setText("board_compressed.gbr")
                 e1.setText("board_converted.gbr")
                 with mock.patch.object(QMessageBox, "critical") as crit:

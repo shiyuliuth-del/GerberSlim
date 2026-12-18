@@ -50,6 +50,7 @@ from .diagnostics import format_error_report
 from .engine import CompressionEngine, EngineCancelled
 from .hardware import HardwareProfile, detect_hardware
 from .inputs import is_gds_input
+from .layer_spec import LayerSpecError, normalize_layer_name, normalize_layer_specs
 from .model import CompressionResult, Options, Stats, format_duration
 from .profiles import DEFAULT_PROFILE_ID, PROFILE_ORDER, PROFILES, get_profile
 
@@ -142,6 +143,37 @@ def _predicted_converted_path(path: str) -> str:
     if root.lower().endswith("_compressed"):
         root = root[: -len("_compressed")]
     return root + "_converted.gbr"
+
+
+def _strip_gbr_suffix(name: str) -> str:
+    """Return the editable Gerber name without the automatic .gbr suffix."""
+    text = str(name).strip()
+    if text.lower().endswith(".gbr"):
+        text = text[:-4]
+    return text
+
+
+def _display_layer_name(raw: str) -> str:
+    """Best-effort basename/stem for layer names from config values."""
+    if not raw:
+        return ""
+    base = os.path.basename(str(raw).strip().replace("\\", "/"))
+    return _strip_gbr_suffix(base)
+
+
+def _default_multi_gds_output(path: str, selected) -> str:
+    """Default combined output path for the checked GDS layer names.
+
+    One selected layer keeps the historical target-filename semantics; two or
+    more selected layers produce one combined ``<stem>_compressed.gbr``.
+    """
+    base_dir = os.path.dirname(os.path.abspath(path))
+    stem = Path(path).stem
+    if len(selected) == 1:
+        filename = selected[0][1] + ".gbr"
+    else:
+        filename = stem + "_compressed.gbr"
+    return os.path.abspath(os.path.join(base_dir, filename))
 
 
 class LayerScanThread(QThread):
@@ -502,8 +534,9 @@ class MainWindow(QMainWindow):
         fl.addWidget(self.output_edit, 1, 1)
         fl.addWidget(self.btn_out, 1, 2)
 
-        # GDS/OAS layer table (hidden for Gerber input).  Each row is one
-        # layer; checked rows produce one independent Gerber output each.
+        # GDS/OAS layer table (hidden for Gerber input).  Checked rows are
+        # exported together when 多层Gerber is checked (the default), or as
+        # one independent Gerber per row when unchecked.
         self.gds_panel = QWidget()
         gl = QVBoxLayout(self.gds_panel)
         gl.setContentsMargins(0, 2, 0, 0)
@@ -511,15 +544,25 @@ class MainWindow(QMainWindow):
         self.gds_status = QLabel("选择 GDS/OAS 文件后读取层列表…")
         self.gds_status.setObjectName("hint")
         gl.addWidget(self.gds_status)
+        self.chk_multi_layer = QCheckBox("多层Gerber")
+        self.chk_multi_layer.setChecked(True)
+        self.chk_multi_layer.setToolTip(
+            "默认勾选：把选中的 GDS/OAS 层导出到同一个 Gerber 图纸中，"
+            "图层名（%LN）使用表格中的目标 Gerber 名称；"
+            "取消勾选：每个选中层分别输出一个 Gerber 文件。"
+        )
+        self.chk_multi_layer.toggled.connect(self._on_multi_layer_toggled)
+        gl.addWidget(self.chk_multi_layer)
         self.gds_table = QTableWidget(0, 4)
         self.gds_table.setHorizontalHeaderLabels(
-            ["转换", "层号", "图形定义数", "目标 Gerber 文件名（可单独修改）"]
+            ["转换", "层号", "图形定义数", "目标 Gerber 文件名"]
         )
         self.gds_table.verticalHeader().setVisible(False)
         self.gds_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.gds_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.gds_table.setMinimumHeight(96)
         self.gds_table.setMaximumHeight(210)
+        self.gds_table.itemChanged.connect(self._on_gds_table_item_changed)
         header = self.gds_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
@@ -965,6 +1008,7 @@ class MainWindow(QMainWindow):
     def _apply_auto_config_to_ui(self, cfg: AutoConfig) -> None:
         opts = cfg.options
         self._auto_options = opts
+        self.chk_multi_layer.setChecked(bool(cfg.multi_layer))
         # Format first: capability rules are derived from the selected profile.
         self._set_combo(self.format_combo, opts.output_format)
         self._update_format_capabilities()
@@ -1009,11 +1053,64 @@ class MainWindow(QMainWindow):
             if cfg.auto_start:
                 QTimer.singleShot(0, self._start_auto_if_ready)
         else:
-            self.output_edit.clear()
+            if cfg.output_path:
+                self.output_edit.setText(cfg.output_path)
+                self._auto_output = ""
             if self._layer_loaded:
                 self._apply_auto_layers_to_table(cfg)
                 if cfg.auto_start:
                     QTimer.singleShot(0, self._start_auto_if_ready)
+
+    def _sync_auto_gds_output_display(self, cfg: AutoConfig) -> None:
+        if not cfg.multi_layer:
+            return
+        inp = cfg.input_path
+        base_input_dir = os.path.dirname(os.path.abspath(inp))
+        stem = Path(inp).stem
+
+        def resolve_raw(raw: str) -> str:
+            expanded = os.path.expanduser(os.path.expandvars(str(raw)))
+            if os.path.isabs(expanded):
+                return os.path.normpath(expanded)
+            if cfg.output_dir is not None:
+                return os.path.normpath(os.path.join(cfg.output_dir, expanded))
+            if os.path.dirname(expanded):
+                return os.path.normpath(os.path.join(cfg.base_dir, expanded))
+            return os.path.normpath(os.path.join(base_input_dir, expanded))
+
+        if cfg.output_path:
+            target = os.path.normpath(cfg.output_path)
+        else:
+            if cfg.layers is not None:
+                layers = list(cfg.layers)
+            else:
+                layers = []
+                for row in range(self.gds_table.rowCount()):
+                    item = self.gds_table.item(row, 1)
+                    if item is not None:
+                        try:
+                            layers.append(int(item.text()))
+                        except ValueError:
+                            pass
+            if len(layers) == 1:
+                layer = layers[0]
+                raw = cfg.layer_outputs.get(layer)
+                if raw:
+                    target = resolve_raw(raw)
+                else:
+                    target = os.path.join(
+                        cfg.output_dir or base_input_dir,
+                        f"{stem}_L{layer}.gbr",
+                    )
+            else:
+                target = os.path.join(
+                    cfg.output_dir or base_input_dir,
+                    f"{stem}_compressed.gbr",
+                )
+        if not os.path.splitext(target)[1]:
+            target += ".gbr"
+        self.output_edit.setText(os.path.normpath(target))
+        self._auto_output = ""
 
     def _apply_auto_layers_to_table(self, cfg: AutoConfig) -> None:
         if self.gds_table.rowCount() == 0:
@@ -1035,11 +1132,12 @@ class MainWindow(QMainWindow):
             edit = self.gds_table.cellWidget(row, 3)
             if edit is not None and layer in cfg.layer_outputs:
                 raw = cfg.layer_outputs[layer]
-                # Cell accepts a filename; absolute/custom directories are
-                # honoured by the auto job builder below.
-                base = os.path.basename(raw)
-                if base:
-                    edit.setText(base)
+                # Cell shows only the name (no .gbr suffix); absolute/custom
+                # directories are resolved by the auto job builder below.
+                display = _display_layer_name(raw)
+                if display:
+                    edit.setText(display)
+        self._sync_auto_gds_output_display(cfg)
         self._auto_layers_ready = True
 
     def _start_auto_if_ready(self) -> None:
@@ -1089,20 +1187,97 @@ class MainWindow(QMainWindow):
         reserved: dict[str, str] = {
             os.path.abspath(inp).casefold(): "输入文件"
         }
+
+        def resolve_raw(raw: str) -> str:
+            expanded = os.path.expanduser(os.path.expandvars(str(raw)))
+            if os.path.isabs(expanded):
+                return os.path.normpath(expanded)
+            if cfg.output_dir is not None:
+                return os.path.normpath(os.path.join(cfg.output_dir, expanded))
+            if os.path.dirname(expanded):
+                return os.path.normpath(os.path.join(cfg.base_dir, expanded))
+            return os.path.normpath(os.path.join(base_input_dir, expanded))
+
+        def ensure_gbr(target: str) -> str:
+            if not os.path.splitext(target)[1]:
+                target += ".gbr"
+            return target
+
+        if cfg.multi_layer:
+            mapping_raw: list[tuple[int, str]] = []
+            for layer in layers:
+                raw = cfg.layer_outputs.get(layer)
+                if raw:
+                    name = _display_layer_name(str(raw))
+                    if not name:
+                        self._auto_log_error(
+                            f"第 {layer} 层配置的目标名称为空：{raw!r}"
+                        )
+                        return None
+                else:
+                    name = f"{stem}_L{layer}"
+                mapping_raw.append((layer, name))
+            try:
+                mapping = normalize_layer_specs(mapping_raw)
+            except LayerSpecError as exc:
+                self._auto_log_error(str(exc))
+                return None
+            if (len(mapping) > 1
+                    and get_profile(options.output_format).id != "custom"):
+                self._auto_log_error("多层 Gerber 仅支持自定义RS-274X 输出格式")
+                return None
+            if cfg.output_path:
+                target = os.path.normpath(cfg.output_path)
+            elif len(mapping) == 1:
+                layer = mapping[0][0]
+                raw = cfg.layer_outputs.get(layer)
+                if raw:
+                    target = resolve_raw(raw)
+                else:
+                    target = os.path.normpath(os.path.join(
+                        cfg.output_dir or base_input_dir,
+                        mapping[0][1] + ".gbr",
+                    ))
+            else:
+                target = os.path.normpath(os.path.join(
+                    cfg.output_dir or base_input_dir,
+                    f"{stem}_compressed.gbr",
+                ))
+            target = ensure_gbr(target)
+            target_abs = os.path.abspath(target)
+            key = target_abs.casefold()
+            if key in reserved:
+                self._auto_log_error(
+                    f"多层 Gerber 输出路径与{reserved[key]}冲突：{target_abs}"
+                )
+                return None
+            converted = os.path.abspath(_predicted_converted_path(target_abs)).casefold()
+            if converted in reserved:
+                self._auto_log_error(
+                    f"多层 Gerber 转换中间文件与{reserved[converted]}冲突：{converted}"
+                )
+                return None
+            if os.path.exists(target_abs) and not cfg.overwrite:
+                self._auto_log_error(
+                    "输出文件已存在且 overwrite=false：" + target_abs
+                )
+                return None
+            return [(
+                inp, target_abs,
+                replace(
+                    options,
+                    gds_layers=",".join(str(x) for x in layers),
+                    gds_layer_names=mapping,
+                ),
+                None,
+            )]
+
         jobs = []
         existing = []
         for layer in layers:
             raw = cfg.layer_outputs.get(layer)
             if raw:
-                expanded = os.path.expanduser(os.path.expandvars(str(raw)))
-                if os.path.isabs(expanded):
-                    target = os.path.normpath(expanded)
-                elif cfg.output_dir is not None:
-                    target = os.path.normpath(os.path.join(cfg.output_dir, expanded))
-                elif os.path.dirname(expanded):
-                    target = os.path.normpath(os.path.join(cfg.base_dir, expanded))
-                else:
-                    target = os.path.normpath(os.path.join(base_input_dir, expanded))
+                target = resolve_raw(raw)
             elif cfg.output_path:
                 if len(layers) == 1:
                     target = os.path.normpath(cfg.output_path)
@@ -1116,8 +1291,7 @@ class MainWindow(QMainWindow):
                 target = os.path.normpath(
                     os.path.join(cfg.output_dir or base_input_dir, name)
                 )
-            if not os.path.splitext(target)[1]:
-                target += ".gbr"
+            target = ensure_gbr(target)
             key = target.casefold()
             if key in reserved:
                 self._auto_log_error(
@@ -1282,23 +1456,26 @@ class MainWindow(QMainWindow):
             layer_item.setFlags(Qt.ItemIsEnabled)
             count_item = QTableWidgetItem(f"{count:,}")
             count_item.setFlags(Qt.ItemIsEnabled)
-            edit = QLineEdit(f"{stem}_L{layer}.gbr")
+            edit = QLineEdit(f"{stem}_L{layer}")
             edit.setToolTip(
-                "该层最终压缩输出的 Gerber 文件名；保存位置固定为输入文件所在目录"
+                "该层的目标 Gerber 名称（不含 .gbr，输出时自动补后缀）；"
+                "多层Gerber 勾选时作为合并图纸中的图层名，取消勾选时作为单独输出文件名"
+            )
+            edit.editingFinished.connect(
+                lambda e=edit: self._normalize_gds_layer_edit(e)
             )
             self.gds_table.setItem(row, 0, chk)
             self.gds_table.setItem(row, 1, layer_item)
             self.gds_table.setItem(row, 2, count_item)
             self.gds_table.setCellWidget(row, 3, edit)
         self._layer_loaded = True
-        self.gds_status.setText(
-            f"共 {len(layers)} 层；勾选要转换的层，每层输出一个 Gerber 文件。"
-        )
+        self._update_gds_status()
         self._append_log(f"读取到 {len(layers)} 个 GDS/OAS 层。")
         if self._auto_config is not None and os.path.abspath(path) == os.path.abspath(self._auto_config.input_path):
             self._apply_auto_layers_to_table(self._auto_config)
             if self._auto_config.auto_start:
                 QTimer.singleShot(0, self._start_auto_if_ready)
+        self._refresh_gds_output_default()
 
     def _on_layers_failed(self, path: str, gen: int, message: str) -> None:
         if gen != self._layer_generation or path != self._layer_path:
@@ -1309,6 +1486,83 @@ class MainWindow(QMainWindow):
         if self._auto_config is not None and os.path.abspath(path) == os.path.abspath(self._auto_config.input_path):
             self._auto_log_error("读取 GDS/OAS 层列表失败：" + message)
 
+    def _on_gds_table_item_changed(self, item) -> None:
+        if (item is not None and item.column() == 0
+                and getattr(self, "_layer_loaded", False)):
+            self._refresh_gds_output_default()
+
+    def _normalize_gds_layer_edit(self, edit) -> None:
+        if edit is None:
+            return
+        raw = edit.text().strip()
+        stripped = _strip_gbr_suffix(raw)
+        if stripped != edit.text():
+            edit.setText(stripped)
+        self._refresh_gds_output_default()
+
+    def _checked_gds_entries(self) -> list[tuple[int, str]]:
+        """Return checked rows with normalized names, skipping invalid ones."""
+        entries: list[tuple[int, str]] = []
+        for row in range(self.gds_table.rowCount()):
+            chk = self.gds_table.item(row, 0)
+            if chk is None or chk.checkState() != Qt.Checked:
+                continue
+            layer_item = self.gds_table.item(row, 1)
+            if layer_item is None:
+                continue
+            try:
+                layer = int(layer_item.text())
+            except ValueError:
+                continue
+            edit = self.gds_table.cellWidget(row, 3)
+            raw = edit.text().strip() if edit is not None else ""
+            try:
+                name = normalize_layer_name(raw)
+            except LayerSpecError:
+                return []
+            entries.append((layer, name))
+        return entries
+
+    def _refresh_gds_output_default(self) -> None:
+        if not self.chk_multi_layer.isChecked():
+            return
+        path = self.input_edit.text().strip() or self._layer_path
+        if not path or not is_gds_input(path):
+            return
+        checked = self._checked_gds_entries()
+        default = _default_multi_gds_output(path, checked)
+        current = self.output_edit.text().strip()
+        old_default = getattr(self, "_auto_output", "")
+        if not current or current == old_default:
+            self._auto_output = default
+            self.output_edit.setText(default)
+
+    def _update_gds_status(self) -> None:
+        if not getattr(self, "_layer_loaded", False):
+            return
+        n = self.gds_table.rowCount()
+        if self.chk_multi_layer.isChecked():
+            self.gds_status.setText(
+                f"共 {n} 层；勾选要转换的层，将按目标名称合并导出到同一个 Gerber 图纸中。"
+            )
+        else:
+            self.gds_status.setText(
+                f"共 {n} 层；勾选要转换的层，每层输出一个 Gerber 文件。"
+            )
+
+    def _on_multi_layer_toggled(self, checked: bool) -> None:
+        path = self.input_edit.text().strip()
+        if not path or not is_gds_input(path):
+            self._update_gds_status()
+            return
+        for widget in (self.lab_out, self.output_edit, self.btn_out):
+            widget.setVisible(bool(checked))
+        if checked:
+            self._refresh_gds_output_default()
+        # Keep user-entered output paths across mode toggles; the hidden field
+        # is simply ignored when unchecked.
+        self._update_gds_status()
+
     def _on_input_changed(self) -> None:
         if self.thread is not None and self.thread.isRunning():
             return
@@ -1317,14 +1571,25 @@ class MainWindow(QMainWindow):
             return
         size = os.path.getsize(path)
         is_gds = is_gds_input(path)
-        for widget in (self.lab_out, self.output_edit, self.btn_out):
-            widget.setVisible(not is_gds)
-        self.gds_panel.setVisible(is_gds)
         if is_gds:
-            self._auto_output = ""
-            self.output_edit.clear()
+            multi = self.chk_multi_layer.isChecked()
+            for widget in (self.lab_out, self.output_edit, self.btn_out):
+                widget.setVisible(multi)
+            self.gds_panel.setVisible(True)
+            base_dir = os.path.dirname(os.path.abspath(path))
+            default = os.path.abspath(os.path.join(
+                base_dir, Path(path).stem + "_compressed.gbr"
+            ))
+            old_auto = self._auto_output
+            current = self.output_edit.text().strip()
+            self._auto_output = default
+            if not current or current == old_auto:
+                self.output_edit.setText(default)
             self._start_layer_scan(path)
         else:
+            for widget in (self.lab_out, self.output_edit, self.btn_out):
+                widget.setVisible(True)
+            self.gds_panel.setVisible(False)
             if self._layer_thread is not None and self._layer_thread.isRunning():
                 self._layer_thread.cancel()
             self._layer_generation += 1
@@ -1351,10 +1616,7 @@ class MainWindow(QMainWindow):
                 "输入文件已变化，请等待层列表重新读取完成后再开始。",
             )
             return None
-        jobs = []
-        reserved: dict[str, str] = {
-            os.path.abspath(inp).casefold(): "输入文件"
-        }
+        selected: list[tuple[int, str]] = []
         for row in range(self.gds_table.rowCount()):
             chk = self.gds_table.item(row, 0)
             if chk is None or chk.checkState() != Qt.Checked:
@@ -1364,43 +1626,101 @@ class MainWindow(QMainWindow):
                 continue
             layer = int(layer_item.text())
             edit = self.gds_table.cellWidget(row, 3)
-            name = edit.text().strip() if edit is not None else ""
-            if not name:
-                QMessageBox.warning(self, "缺少目标名称", f"第 {layer} 层没有设置目标 Gerber 文件名。")
+            raw = edit.text().strip() if edit is not None else ""
+            if not raw:
+                QMessageBox.warning(
+                    self, "缺少目标名称", f"第 {layer} 层没有设置目标 Gerber 名称。"
+                )
                 return None
-            problem = _filename_problem(name)
-            if problem:
-                QMessageBox.warning(self, "文件名无效", f"第 {layer} 层：{problem}")
+            try:
+                name = normalize_layer_name(raw)
+            except LayerSpecError as exc:
+                QMessageBox.warning(self, "文件名无效", f"第 {layer} 层：{exc}")
                 return None
-            if not os.path.splitext(name)[1]:
-                name += ".gbr"
-            target = os.path.abspath(os.path.join(base_dir, name))
+            if edit is not None and edit.text() != name:
+                edit.setText(name)
+            selected.append((layer, name))
+        if not selected:
+            QMessageBox.warning(self, "未选择层", "请至少勾选一个要转换的 GDS/OAS 层。")
+            return None
+        try:
+            selected = list(normalize_layer_specs(selected))
+        except LayerSpecError as exc:
+            QMessageBox.critical(self, "图层配置无效", str(exc))
+            return None
+        reserved: dict[str, str] = {
+            os.path.abspath(inp).casefold(): "输入文件"
+        }
+        multi = self.chk_multi_layer.isChecked()
+        if multi:
+            if len(selected) > 1 and get_profile(options.output_format).id != "custom":
+                QMessageBox.warning(
+                    self, "输出格式不支持",
+                    "多个图层合并到同一个 Gerber 仅支持自定义RS-274X 输出格式。\n"
+                    "请取消勾选「多层Gerber」分别输出，或选择自定义RS-274X。",
+                )
+                return None
+            out_text = self.output_edit.text().strip()
+            if out_text:
+                expanded = os.path.expanduser(os.path.expandvars(out_text))
+                target = os.path.abspath(
+                    expanded if os.path.isabs(expanded)
+                    else os.path.join(base_dir, expanded)
+                )
+            else:
+                target = _default_multi_gds_output(inp, selected)
+            if not os.path.splitext(target)[1]:
+                target += ".gbr"
             key = target.casefold()
             if key in reserved:
                 QMessageBox.critical(
                     self, "路径冲突",
-                    f"层 {layer} 的目标文件与{reserved[key]}或其它层的转换文件冲突：\n{target}",
+                    f"多层 Gerber 输出文件不能覆盖{reserved[key]}：\n{target}",
                 )
                 return None
             converted = os.path.abspath(_predicted_converted_path(target)).casefold()
             if converted in reserved:
                 QMessageBox.critical(
                     self, "路径冲突",
-                    f"层 {layer} 的转换中间文件与{reserved[converted]}或其它层输出冲突：\n{converted}",
+                    f"多层 Gerber 转换中间文件与{reserved[converted]}冲突：\n{converted}",
                 )
                 return None
-            reserved[key] = f"层 {layer} 输出"
-            if converted != key:
-                reserved[converted] = f"层 {layer} 转换文件"
-            jobs.append((inp, target, replace(options, gds_layers=str(layer)), layer))
-        if not jobs:
-            QMessageBox.warning(self, "未选择层", "请至少勾选一个要转换的 GDS/OAS 层。")
-            return None
-        if len(jobs) > 1:
-            jobs = [
-                (inp, target, replace(jopt, keep_gds_library=True), layer)
-                for inp, target, jopt, layer in jobs
-            ]
+            jobs = [(
+                inp, target,
+                replace(
+                    options,
+                    gds_layers=",".join(str(layer) for layer, _ in selected),
+                    gds_layer_names=tuple(selected),
+                ),
+                None,
+            )]
+        else:
+            jobs = []
+            for layer, name in selected:
+                target = os.path.abspath(os.path.join(base_dir, name + ".gbr"))
+                key = target.casefold()
+                if key in reserved:
+                    QMessageBox.critical(
+                        self, "路径冲突",
+                        f"层 {layer} 的目标文件与{reserved[key]}或其它层的转换文件冲突：\n{target}",
+                    )
+                    return None
+                converted = os.path.abspath(_predicted_converted_path(target)).casefold()
+                if converted in reserved:
+                    QMessageBox.critical(
+                        self, "路径冲突",
+                        f"层 {layer} 的转换中间文件与{reserved[converted]}或其它层输出冲突：\n{converted}",
+                    )
+                    return None
+                reserved[key] = f"层 {layer} 输出"
+                if converted != key:
+                    reserved[converted] = f"层 {layer} 转换文件"
+                jobs.append((inp, target, replace(options, gds_layers=str(layer)), layer))
+            if len(jobs) > 1:
+                jobs = [
+                    (a, target, replace(jopt, keep_gds_library=True), layer)
+                    for a, target, jopt, layer in jobs
+                ]
         existing = [job[1] for job in jobs if os.path.exists(job[1])]
         if existing:
             listing = "\n".join(existing[:8])
@@ -1561,9 +1881,18 @@ class MainWindow(QMainWindow):
         self._append_log("")
         self._append_log(f"开始处理：{inp}")
         if is_gds:
-            self._append_log(f"选中 {len(jobs)} 层，将输出 {len(jobs)} 个 Gerber 文件")
-            for _, target, _, layer in jobs:
-                self._append_log(f"层 {layer} → {target}")
+            if (len(jobs) == 1 and jobs[0][3] is None
+                    and getattr(jobs[0][2], "gds_layer_names", ())):
+                mapping = jobs[0][2].gds_layer_names
+                self._append_log(
+                    f"多层 Gerber：选中 {len(mapping)} 层，合并输出到同一个 Gerber：{out}"
+                )
+                for layer, layer_name in mapping:
+                    self._append_log(f"层 {layer} → 图层名 {layer_name}")
+            else:
+                self._append_log(f"选中 {len(jobs)} 层，将输出 {len(jobs)} 个 Gerber 文件")
+                for _, target, _, layer in jobs:
+                    self._append_log(f"层 {layer} → {target}")
         else:
             self._append_log(f"输出：{out}")
         self._append_log(f"输出 Gerber 版本：{get_profile(self._format_profile_id()).label}")

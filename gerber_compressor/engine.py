@@ -1442,7 +1442,20 @@ class CompressionEngine:
 
             try:
                 requested_layers = None
-                if self.options.gds_layers.strip():
+                layer_names = None
+                if self.options.gds_layer_names:
+                    from .layer_spec import LayerSpecError, normalize_layer_specs
+                    try:
+                        layer_names = normalize_layer_specs(
+                            self.options.gds_layer_names
+                        )
+                    except LayerSpecError as exc:
+                        raise ValueError(str(exc)) from exc
+                    if (len(layer_names) > 1
+                            and get_profile(self.options.output_format).id != "custom"):
+                        raise ValueError("多层 Gerber 仅支持自定义RS-274X 输出格式")
+                    requested_layers = {layer for layer, _ in layer_names}
+                elif self.options.gds_layers.strip():
                     try:
                         requested_layers = {
                             int(x) for x in self.options.gds_layers.replace(" ", "").split(",")
@@ -1465,6 +1478,7 @@ class CompressionEngine:
                             layers=requested_layers,
                             keep_library=self.options.keep_gds_library,
                             pause_event=self._pause,
+                            layer_names=layer_names,
                         )
                         break
                     except ConversionCancelled as exc:

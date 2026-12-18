@@ -48,6 +48,7 @@ class AutoConfig:
     options: Options = field(default_factory=Options)
     overwrite: bool = True
     auto_start: bool = True
+    multi_layer: bool = True
 
     def resolve(self, path: str) -> str:
         """Resolve a config-relative path (absolute paths are unchanged)."""
@@ -436,6 +437,12 @@ def load_startup_config(path: str) -> AutoConfig:
         source, ("auto_start", "auto_run", "autorun", "enabled", "自动开始", "自动压缩", "自动运行"), True
     )
     auto_start = _as_bool(auto_val, "auto_start")
+    multi_val = _first(
+        source,
+        ("multi_layer", "multi_gerber", "multilayer", "多层Gerber", "多层gerber", "多层"),
+        True,
+    )
+    multi_layer = _as_bool(multi_val, "multi_layer")
 
     return AutoConfig(
         config_path=config_path,
@@ -448,4 +455,5 @@ def load_startup_config(path: str) -> AutoConfig:
         options=options,
         overwrite=overwrite,
         auto_start=auto_start,
+        multi_layer=multi_layer,
     )

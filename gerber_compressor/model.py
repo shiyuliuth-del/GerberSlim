@@ -192,6 +192,9 @@ class Options:
     chunk_size_mb: float = 0.0
     max_contour_points: int = 4_000_000
     gds_layers: str = ""
+    # Ordered (layer_number, layer_name) pairs for multi-layer single-Gerber
+    # export; when non-empty, all listed layers are exported as %LN sublayers.
+    gds_layer_names: tuple[tuple[int, str], ...] = ()
     output_format: str = "custom"
     # Internal GUI batch hint: keep the parsed GDS/OAS library across the
     # per-layer runs, then release it when the batch finishes.
@@ -210,6 +213,12 @@ class Options:
             raise ValueError("并行进程数不能为负数")
         if self.max_contour_points < 1000:
             raise ValueError("单个轮廓点数上限过小")
+        if self.gds_layer_names:
+            from .layer_spec import LayerSpecError, normalize_layer_specs
+            try:
+                normalize_layer_specs(self.gds_layer_names)
+            except LayerSpecError as exc:
+                raise ValueError(str(exc)) from exc
         from .profiles import get_profile
         get_profile(self.output_format)
 

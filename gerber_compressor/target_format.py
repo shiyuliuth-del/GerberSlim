@@ -1624,7 +1624,9 @@ class _Rewriter:
         self.in_path = in_path
         self.out_path = out_path
         self.profile = profile
-        self.layer_encoding = layer_encoding
+        self.layer_encoding = (
+            layer_encoding.lower() if isinstance(layer_encoding, str) else None
+        )
         self.cancel = cancel_event
         self.pause = pause_event
         self.log = log_cb or (lambda m: None)
@@ -1934,14 +1936,25 @@ class _Rewriter:
             if up.startswith(b"LN"):
                 if not self.custom:
                     continue
-                name_raw = cmd[2:]
+                if self.src_region:
+                    raise TargetFormatError(
+                        "%LN 子层声明不允许出现在未闭合的 G36/G37 区域内"
+                    )
+                name_raw = cmd[2:].strip()
                 name = None
-                if self.layer_encoding == "gbk":
+                if self.layer_encoding in ("gbk", "cp936"):
                     try:
                         name = name_raw.decode("gbk")
                     except UnicodeDecodeError as exc:
                         raise TargetFormatError(
                             f"%LN 子层名不是合法 GBK 编码: {name_raw[:80]!r}"
+                        ) from exc
+                elif self.layer_encoding in ("utf-8", "utf8"):
+                    try:
+                        name = name_raw.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise TargetFormatError(
+                            f"%LN 子层名不是合法 UTF-8 编码: {name_raw[:80]!r}"
                         ) from exc
                 elif name_raw.isascii():
                     name = name_raw.decode("ascii")
@@ -1976,21 +1989,61 @@ class _Rewriter:
                             # GBK mojibake "鐜荤拑" but fails GB2312 cleanly.
                             name = utf_ok
                         elif gbk_ok is not None and utf_ok is not None:
-                            # Both decode: prefer the one whose characters are
-                            # mostly CJK/fullwidth (avoids mojibake such as
-                            # GBK "丝印" decoding as UTF-8 '˿ӡ').
-                            def cjk_score(t):
-                                return sum(1 for ch in t if 0x4E00 <= ord(ch) <= 0x9FFF or 0x3000 <= ord(ch) <= 0x303F or 0xFF00 <= ord(ch) <= 0xFFEF)
-                            if cjk_score(gbk_ok) >= cjk_score(utf_ok):
-                                name = gbk_ok
-                            else:
+                            def _clean_utf8_layer_text(t: str) -> bool:
+                                return all(
+                                    0x20 <= ord(ch) < 0x7F
+                                    or 0x4E00 <= ord(ch) <= 0x9FFF
+                                    or 0x3000 <= ord(ch) <= 0x303F
+                                    or 0xFF00 <= ord(ch) <= 0xFFEF
+                                    for ch in t
+                                )
+
+                            # GB2312 level-2 chars use lead bytes D8-F7.  UTF-8
+                            # 3-byte Chinese bytes (E4-E9...) interpreted as
+                            # GBK almost always produce such rare chars, while
+                            # ordinary GBK names mostly stay in B0-D7.
+                            def _gbk_has_rare_lead(raw: bytes) -> bool:
+                                i = 0
+                                n = len(raw)
+                                while i < n:
+                                    b = raw[i]
+                                    if b < 0x80:
+                                        i += 1
+                                        continue
+                                    if i + 1 < n:
+                                        if 0xD8 <= b <= 0xF7:
+                                            return True
+                                        i += 2
+                                    else:
+                                        i += 1
+                                return False
+
+                            if (_clean_utf8_layer_text(utf_ok)
+                                    and _gbk_has_rare_lead(name_raw)):
                                 name = utf_ok
+                            else:
+                                # Both decode: prefer the one whose characters are
+                                # mostly CJK/fullwidth (avoids mojibake such as
+                                # GBK "丝印" decoding as UTF-8 '˿ӡ').
+                                def cjk_score(t):
+                                    return sum(1 for ch in t if 0x4E00 <= ord(ch) <= 0x9FFF or 0x3000 <= ord(ch) <= 0x303F or 0xFF00 <= ord(ch) <= 0xFFEF)
+                                if cjk_score(gbk_ok) >= cjk_score(utf_ok):
+                                    name = gbk_ok
+                                else:
+                                    name = utf_ok
                         elif gbk_ok is not None:
                             name = gbk_ok
                         elif utf_ok is not None:
                             name = utf_ok
                         else:
                             name = name_raw.decode("gbk", "replace")
+                # Geometry emitted before the first %LN opens an implicit
+                # FL1 layer; register it so an explicit %LNFL1*% cannot
+                # silently merge into it or produce a duplicate header.
+                if self.custom_emitter.current_layer is not None:
+                    self._seen_target_layers.add(
+                        self.custom_emitter.current_layer
+                    )
                 layer_name = _sanitize_layer_name(name)
                 if layer_name in self._seen_target_layers:
                     raise TargetFormatError(
@@ -2842,16 +2895,22 @@ class _Rewriter:
     def _find_free_custom_d(self, allow_gaps: bool = False) -> int:
         """Find a free output D-code without mutating allocator state."""
         used = self._used_output_dcodes
+        # D10..D9999 contains 9990 slots; always keep at least one free slot
+        # for the mandatory trailing zero placeholder aperture.
+        if len(used) >= 9989:
+            in_range = sum(1 for d in used if 10 <= d <= 9999)
+            if in_range >= 9989:
+                return 0
         cand = self.custom_d_counter + 1
         if 10 <= cand <= 9998 and cand not in used:
             return cand
         if not allow_gaps:
             return 0
         # Source canonical apertures (especially from chunked Stage4 output)
-        # can occupy high D-codes up to D9998.  Layer-private aperture clones
-        # may reuse free gaps in that case instead of failing when the
-        # sequential cursor is exhausted.  Online macroization keeps its
-        # legacy threshold semantics.
+        # can occupy high D-codes up to D9998.  Layer-private clones and
+        # online macroization reuse free gaps once the sequential cursor is
+        # exhausted instead of failing; normal-range single-layer output keeps
+        # the original sequential numbering byte-for-byte.
         start = max(10, self._gap_dcode_cursor + 1)
         for cand in range(start, 9999):
             if cand not in used:
@@ -3038,7 +3097,7 @@ class _Rewriter:
         count = len(pending)
         if count < 3:
             return False
-        dcode = self._find_free_custom_d()
+        dcode = self._find_free_custom_d(allow_gaps=True)
         if not dcode:
             self._flush_arc_bucket_pending(bucket)
             bucket.disabled = True
@@ -3109,7 +3168,7 @@ class _Rewriter:
         count = len(pending)
         if count < b.need:
             return
-        dcode = self._find_free_custom_d()
+        dcode = self._find_free_custom_d(allow_gaps=True)
         if not dcode:
             self._simple_macro_disable_bucket(b)
             return
@@ -4018,7 +4077,7 @@ class _Rewriter:
         dcode = self.custom_macro_map.get(key)
         if dcode is None:
             # Leave one D code free for the required trailing zero placeholder.
-            dcode = self._find_free_custom_d()
+            dcode = self._find_free_custom_d(allow_gaps=True)
             if not dcode:
                 return False
             # Target-grid polygon relative to the first vertex (flash point).
@@ -4440,7 +4499,16 @@ class _Rewriter:
                 table = list(self.defs.table_lines)
                 placeholder_line = table[-1] if table else ""
                 macros = list(self.defs.macros_lines) + list(self.custom_new_macros)
-                adds = table[:-1] + list(self.custom_new_adds)
+                def _add_sort_key(line: str):
+                    m = re.match(r"^%ADD(\d+)([A-Za-z])", line)
+                    if not m:
+                        return (2, 0)
+                    kind = 0 if m.group(2).upper() == "C" else 1
+                    return (kind, int(m.group(1)))
+                adds = sorted(
+                    table[:-1] + list(self.custom_new_adds),
+                    key=_add_sort_key,
+                )
                 if self.custom_new_adds:
                     used_final = set(self._used_output_dcodes)
                     max_code = max(used_final, default=9)
@@ -4791,7 +4859,13 @@ def validate_custom_rs274x(path: str, cancel_event=None, progress_cb=None) -> Ta
                         if macro_prims == 0:
                             err(macro_head_line, "宏定义没有图元")
                         if macro_name is not None:
-                            macros[macro_name] = macro_prims
+                            if macro_name in macros:
+                                err(
+                                    macro_head_line,
+                                    f"宏名重复定义: {macro_name}",
+                                )
+                            else:
+                                macros[macro_name] = macro_prims
                         continue
                     ptext = body.decode("gbk", "replace")
                     prims = macro_prims + 1
@@ -4952,7 +5026,10 @@ def validate_custom_rs274x(path: str, cancel_event=None, progress_cb=None) -> Ta
                             err(ln, "宏光圈名必须为 MACRO<D码> 且与 D 码一致")
                         elif kind not in macros:
                             err(ln, f"光圈 D{d} 引用了未定义的宏 {kind}")
-                    apertures[d] = (kind, param)
+                    if d in apertures:
+                        err(ln, f"光圈 D{d} 重复定义")
+                    else:
+                        apertures[d] = (kind, param)
                     continue
                 if body == b"G75*":
                     if saw_g75:

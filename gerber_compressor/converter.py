@@ -362,7 +362,10 @@ _PACKAGE_REGION_BEGIN = "G04 GERBERSLIM PACKAGE REGION BEGIN*"
 _PACKAGE_REGION_END = "G04 GERBERSLIM PACKAGE REGION END*"
 _PACKAGE_PROTECT_FLAG_0 = "G04 GERBERSLIM PACKAGE PROTECT 0*"
 _PACKAGE_PROTECT_FLAG_1 = "G04 GERBERSLIM PACKAGE PROTECT 1*"
+_PACKAGE_EVIDENCE_FLAG_0 = "G04 GERBERSLIM PACKAGE EVIDENCE 0*"
+_PACKAGE_EVIDENCE_FLAG_1 = "G04 GERBERSLIM PACKAGE EVIDENCE 1*"
 assert len(_PACKAGE_PROTECT_FLAG_0) == len(_PACKAGE_PROTECT_FLAG_1)
+assert len(_PACKAGE_EVIDENCE_FLAG_0) == len(_PACKAGE_EVIDENCE_FLAG_1)
 
 
 def _is_package_cell(cell) -> bool:
@@ -753,6 +756,7 @@ def _convert_named_layers(
     keep_library: bool = False,
     pause_event=None,
     package_mode: bool = False,
+    package_safe: bool = False,
 ) -> dict:
     """Convert selected GDS/OAS layers into one multi-``%LN`` Gerber file.
 
@@ -785,9 +789,12 @@ def _convert_named_layers(
     package_count = 0
     package_macros = 0
     package_regions = 0
+    package_normal = 0
     package_dcodes: set[int] = set()
     package_region_protected = False
     flattened_package_mode = False
+    package_evidence = False
+    package_cells = False
     read_chunk = 4 << 20
 
     safe_name = _safe_comment_name(os.path.basename(input_path))
@@ -830,6 +837,7 @@ def _convert_named_layers(
                         keep_library=True,
                         pause_event=pause_event,
                         package_mode=package_mode,
+                        package_safe=package_safe,
                         package_registry=package_registry,
                     )
                 except ConversionCancelled:
@@ -847,6 +855,7 @@ def _convert_named_layers(
                 package_count += int(info.get("package_count", 0))
                 package_macros += int(info.get("package_macros", 0))
                 package_regions += int(info.get("package_regions", 0))
+                package_normal += int(info.get("package_normal", 0))
                 package_dcodes.update(info.get("package_dcodes", ()))
                 package_region_protected = (
                     package_region_protected
@@ -855,6 +864,12 @@ def _convert_named_layers(
                 flattened_package_mode = (
                     flattened_package_mode
                     or bool(info.get("flattened_package_mode"))
+                )
+                package_evidence = (
+                    package_evidence or bool(info.get("package_evidence"))
+                )
+                package_cells = (
+                    package_cells or bool(info.get("package_cells"))
                 )
 
                 try:
@@ -942,16 +957,22 @@ def _convert_named_layers(
     if package_mode and package_count:
         log(
             f"封装分组：{package_count:,} 个封装实例 · "
-            f"{package_macros:,} 个单 Flash 宏封装 · "
+            f"{package_macros:,} 个整包宏 Flash · "
+            f"{package_normal:,} 个按 V23 普通流压缩 · "
             f"{package_regions:,} 个整包 G36 区域回退"
         )
     if package_mode and flattened_package_mode:
-        log(
-            "检测到未包裹的平铺图形/封装边框层 127/128/共享封装引用："
-            "已启用整包安全模式，相关图形保持 G36 区域，不拆分逐多边形 Flash，"
-            "以保证机台封装计数。若需宏压缩，请在 RealDataAnalyse 勾选"
-            "“结果自动建Cell”后重新输出 OAS。"
-        )
+        if package_safe:
+            log(
+                "检测到未包裹的平铺图形/封装边框层 127/128/共享封装引用："
+                "已启用严格整包安全模式，相关图形保持 G36 区域，"
+                "不拆分逐多边形 Flash。"
+            )
+        else:
+            log(
+                "检测到平铺封装证据：默认平衡模式对无 Package_* 的图形保持 "
+                "V23 C/G36 压缩；宏安全分组仅作用于 Package_* 单元格。"
+            )
     elif package_mode and not package_count:
         log(
             "未发现 Package_* 封装单元：输出按普通图形处理；若源数据已平铺，"
@@ -977,9 +998,12 @@ def _convert_named_layers(
         "package_count": package_count,
         "package_macros": package_macros,
         "package_regions": package_regions,
+        "package_normal": package_normal,
         "package_dcodes": sorted(package_dcodes),
         "package_region_protected": package_region_protected,
         "flattened_package_mode": flattened_package_mode,
+        "package_evidence": package_evidence,
+        "package_cells": package_cells,
     }
 
 
@@ -994,6 +1018,7 @@ def convert_to_gerber(
     pause_event=None,
     layer_names=None,
     package_mode: bool = False,
+    package_safe: bool = False,
     package_registry=None,
 ) -> dict:
     """Convert *input_path* (GDSII or OASIS) to a region Gerber file.
@@ -1010,6 +1035,7 @@ def convert_to_gerber(
             cancel_event=cancel_event, keep_library=keep_library,
             pause_event=pause_event,
             package_mode=package_mode,
+            package_safe=package_safe,
         )
     log = log_cb or (lambda message: None)
     progress = progress_cb or (lambda event: None)
@@ -1061,12 +1087,15 @@ def convert_to_gerber(
     package_count = 0
     package_macros = 0
     package_regions = 0
+    package_normal = 0
     package_macro_digests: set[bytes] = set()
     package_digest_cache: dict[tuple, bytes] = {}
     package_geometry_stats: dict[bytes, tuple[int, int]] = {}
     saw_package_border = False
     saw_unwrapped_geometry = False
     saw_flattened_common = False
+    saw_package_cell = False
+    normal_package_depth = 0
     # base = unit scale applied to every top-level cell.
     base = (scale, 0.0, 0.0, scale, 0.0, 0.0)
     write_limit = 10_000_000_000
@@ -1100,7 +1129,8 @@ def convert_to_gerber(
         if pts is None:
             skipped += 1
             return
-        saw_unwrapped_geometry = True
+        if normal_package_depth == 0:
+            saw_unwrapped_geometry = True
         key = (layer, datatype)
         if key != last_layer:
             out_append(f"G04 GDS layer {layer}/{datatype}*\n")
@@ -1201,10 +1231,10 @@ def convert_to_gerber(
             })
         flush_buffer()
 
-    def emit_package(cell, xf) -> None:
-        """Emit one outermost package as one compound macro flash or G36s."""
+    def emit_package(cell, xf, depth: int) -> None:
+        """Emit one package as a compound macro or normal V23 geometry."""
         nonlocal total_polygons, total_points, skipped, last_layer
-        nonlocal package_count, package_macros, package_regions
+        nonlocal package_count, package_macros, package_regions, package_normal
         nonlocal package_region_protected
         anchor = (
             _round_package_units(xf[4] / 10.0),
@@ -1217,6 +1247,18 @@ def convert_to_gerber(
             )
         cache_key = _package_instance_cache_key(cell, xf)
         cached_digest = package_digest_cache.get(cache_key)
+        if not package_safe:
+            if not package_macro_digests:
+                package_count += 1
+                package_normal += 1
+                walk(cell, xf, depth, detect_packages=False)
+                return
+            if (cached_digest is not None
+                    and cached_digest not in package_macro_digests):
+                package_count += 1
+                package_normal += 1
+                walk(cell, xf, depth, detect_packages=False)
+                return
         if (cached_digest is not None
                 and cached_digest in package_macro_digests
                 and package_registry is not None):
@@ -1286,8 +1328,21 @@ def convert_to_gerber(
                 })
             return
 
-        # Whole-package fallback: every polygon stays a G36 region and the
-        # markers prevent downstream per-polygon flash/macro splitting.
+        if not package_safe:
+            # Balanced mode: only reusable complete packages become compound
+            # macros.  Unique/rare packages keep the V23 streaming path so
+            # Stage 4/macro-safe compression is not replaced by raw G36.
+            nonlocal normal_package_depth
+            package_normal += 1
+            normal_package_depth += 1
+            try:
+                walk(cell, xf, depth, detect_packages=False)
+            finally:
+                normal_package_depth -= 1
+            return
+
+        # Strict whole-package fallback: every polygon stays a G36 region and
+        # the markers prevent downstream per-polygon flash/macro splitting.
         for line in _package_region_text(anchor, polygons, write_limit):
             out_append(line)
             if len(out_buf) >= 4096:
@@ -1305,12 +1360,15 @@ def convert_to_gerber(
                 "points": total_points,
             })
 
-    def walk(cell, xf, depth: int) -> None:
+    def walk(cell, xf, depth: int, detect_packages: bool = True) -> None:
         nonlocal skipped, saw_package_border, saw_flattened_common
-        if package_mode and _is_package_cell(cell):
+        nonlocal saw_package_cell
+        if _is_package_cell(cell):
+            saw_package_cell = True
+        if package_mode and detect_packages and _is_package_cell(cell):
             if cancelled():
                 raise ConversionCancelled()
-            emit_package(cell, xf)
+            emit_package(cell, xf, depth)
             return
         if cell.name in path:
             raise ConversionError(f"GDS 层次存在循环引用：{cell.name}")
@@ -1395,7 +1453,10 @@ def convert_to_gerber(
                 ref_xf = _ref_affine(ref)
                 rep = ref.repetition
                 if not _has_repetition(rep):
-                    walk(child, _compose(xf, ref_xf), depth + 1)
+                    walk(
+                        child, _compose(xf, ref_xf), depth + 1,
+                        detect_packages=detect_packages,
+                    )
                 else:
                     pa, pb, pc, pd, ptx, pty = xf
                     ra, rb, rc, rd, rtx, rty = ref_xf
@@ -1414,7 +1475,10 @@ def convert_to_gerber(
                             base_tx + pa * ox + pb * oy,
                             base_ty + pc * ox + pd * oy,
                         )
-                        walk(child, child_xf, depth + 1)
+                        walk(
+                            child, child_xf, depth + 1,
+                            detect_packages=detect_packages,
+                        )
         finally:
             path.discard(cell.name)
 
@@ -1541,25 +1605,38 @@ def convert_to_gerber(
             flush_buffer(force=True)
             if cancelled():
                 raise ConversionCancelled()
+            has_package_evidence = bool(
+                saw_package_cell or saw_package_border
+                or saw_flattened_common or package_region_protected
+            )
             needs_global_protect = package_region_protected
-            if package_mode and protect_flag_pos is not None:
-                flat_evidence = saw_package_border or saw_flattened_common
-                if package_count == 0 and flat_evidence:
-                    # Flattened RealData-style layout: package wrappers are
-                    # gone, but package border/common-cell evidence remains.
-                    flattened_package_mode = True
-                    needs_global_protect = True
-                elif saw_unwrapped_geometry and flat_evidence:
-                    # Mixed hierarchy + flattened members: protect all
-                    # unwrapped regions without disturbing existing compound
-                    # package flashes.
-                    flattened_package_mode = True
-                    needs_global_protect = True
-                if needs_global_protect:
-                    package_region_protected = True
-                    f.seek(protect_flag_pos)
-                    f.write(_PACKAGE_PROTECT_FLAG_1 + "\n")
-                    f.seek(0, os.SEEK_END)
+            flat_evidence = saw_package_border or saw_flattened_common
+            if package_mode:
+                if not package_safe:
+                    # Balanced/macro-safe mode: keep V23 C-flash compression.
+                    # Only record evidence so re-compression also disables
+                    # per-shape macros.
+                    if package_count == 0 and flat_evidence:
+                        flattened_package_mode = True
+                elif protect_flag_pos is not None:
+                    if package_count == 0 and flat_evidence:
+                        # Strict flattened RealData-style safety.
+                        flattened_package_mode = True
+                        needs_global_protect = True
+                    elif saw_unwrapped_geometry and flat_evidence:
+                        # Strict mixed hierarchy + flattened members.
+                        flattened_package_mode = True
+                        needs_global_protect = True
+                    if needs_global_protect:
+                        package_region_protected = True
+                        f.seek(protect_flag_pos)
+                        f.write(_PACKAGE_PROTECT_FLAG_1 + "\n")
+                        f.seek(0, os.SEEK_END)
+            if saw_package_cell or package_region_protected:
+                # Flattened border-only drawings intentionally keep the
+                # exact V23 stream (macro_safe is inactive there), so do not
+                # perturb chunk planning with an extra comment.
+                f.write(_PACKAGE_EVIDENCE_FLAG_1 + "\n")
             f.write("M02*\n")
         if cancelled():
             raise ConversionCancelled()
@@ -1581,16 +1658,22 @@ def convert_to_gerber(
     if package_mode and package_count:
         log(
             f"封装分组：{package_count:,} 个封装实例 · "
-            f"{package_macros:,} 个单 Flash 宏封装 · "
+            f"{package_macros:,} 个整包宏 Flash · "
+            f"{package_normal:,} 个按 V23 普通流压缩 · "
             f"{package_regions:,} 个整包 G36 区域回退"
         )
     if package_mode and flattened_package_mode:
-        log(
-            "检测到未包裹的平铺图形/封装边框层 127/128/共享封装引用："
-            "已启用整包安全模式，相关图形保持 G36 区域，不拆分逐多边形 Flash，"
-            "以保证机台封装计数。若需宏压缩，请在 RealDataAnalyse 勾选"
-            "“结果自动建Cell”后重新输出 OAS。"
-        )
+        if package_safe:
+            log(
+                "检测到未包裹的平铺图形/封装边框层 127/128/共享封装引用："
+                "已启用严格整包安全模式，相关图形保持 G36 区域，"
+                "不拆分逐多边形 Flash。"
+            )
+        else:
+            log(
+                "检测到平铺封装证据：默认平衡模式对无 Package_* 的图形保持 "
+                "V23 C/G36 压缩；宏安全分组仅作用于 Package_* 单元格。"
+            )
     elif package_mode and not package_count:
         log(
             "未发现 Package_* 封装单元：输出按普通图形处理；若源数据已平铺，"
@@ -1609,11 +1692,17 @@ def convert_to_gerber(
         "package_count": package_count,
         "package_macros": package_macros,
         "package_regions": package_regions,
+        "package_normal": package_normal,
         "package_dcodes": (
             package_registry.used_dcodes() if package_registry is not None else []
         ),
         "package_region_protected": package_region_protected,
         "flattened_package_mode": flattened_package_mode,
+        "package_evidence": bool(
+            saw_package_cell or saw_package_border
+            or saw_flattened_common or package_region_protected
+        ),
+        "package_cells": bool(saw_package_cell or package_region_protected),
     }
 
 

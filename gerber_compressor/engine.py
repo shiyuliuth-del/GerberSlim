@@ -1073,16 +1073,37 @@ class EngineCancelled(RuntimeError):
     pass
 
 
-_PACKAGE_MARKER_TOKEN = b"GERBERSLIM PACKAGE "
+_PACKAGE_PROTECT_TOKENS = (
+    b"GERBERSLIM PACKAGE PROTECT 1",
+    b"GERBERSLIM PACKAGE REGION BEGIN",
+)
+_PACKAGE_EVIDENCE_TOKEN = b"GERBERSLIM PACKAGE EVIDENCE 1"
 
 
-def _has_package_markers(path: str, limit: int = 1 << 20) -> bool:
-    """Detect GerberSlim's internal package-protection comments early."""
+def _scan_package_tokens(path: str) -> tuple[bool, bool]:
+    """Scan the whole file once for internal protection/evidence markers."""
+    protect = False
+    evidence = False
+    overlap = b""
     try:
-        with open(path, "rb") as f:
-            return _PACKAGE_MARKER_TOKEN in f.read(limit)
+        with open(path, "rb", buffering=1 << 20) as f:
+            while True:
+                chunk = f.read(4 << 20)
+                if not chunk:
+                    break
+                data = overlap + chunk
+                if not protect and any(
+                    token in data for token in _PACKAGE_PROTECT_TOKENS
+                ):
+                    protect = True
+                if not evidence and _PACKAGE_EVIDENCE_TOKEN in data:
+                    evidence = True
+                if protect and evidence:
+                    break
+                overlap = data[-64:]
     except OSError:
-        return False
+        return False, False
+    return protect, evidence
 
 
 def _converted_path(output_path: str) -> str:
@@ -1494,8 +1515,15 @@ class CompressionEngine:
                             pause_event=self._pause,
                             layer_names=layer_names,
                             package_mode=(
-                                get_profile(self.options.output_format).id
+                                bool(
+                                    getattr(self.options, "package_safe", False)
+                                    or getattr(self.options, "macro_safe", False)
+                                )
+                                and get_profile(self.options.output_format).id
                                 == "custom"
+                            ),
+                            package_safe=bool(
+                                getattr(self.options, "package_safe", False)
                             ),
                         )
                         break
@@ -1561,13 +1589,20 @@ class CompressionEngine:
             raise EngineCancelled("用户已取消")
         self._wait_if_paused()
 
+        package_evidence_present = False
         if not needs_convert and not package_region_protected:
             # Re-compressing a saved ``*_converted.gbr`` must not flash the
             # protected whole-package regions into member D03s.
-            if _has_package_markers(input_path):
+            protect_present, evidence_present = _scan_package_tokens(input_path)
+            if protect_present:
                 package_region_protected = True
                 self._log(
                     "检测到整包保护标记：按整包 G36 安全模式重新压缩"
+                )
+            elif evidence_present:
+                package_evidence_present = True
+                self._log(
+                    "检测到封装证据标记：按宏安全模式重新压缩"
                 )
 
         opts, max_pending = effective_options(self.options, self.hw)
@@ -1579,6 +1614,16 @@ class CompressionEngine:
             }
             if forced:
                 opts = replace(opts, **forced)
+        macro_safe_active = bool(
+            (getattr(opts, "macro_safe", False)
+             or getattr(opts, "package_safe", False))
+            and (conv_info.get("package_cells")
+                 or package_region_protected)
+        )
+        if macro_safe_active and not package_region_protected:
+            self._log(
+                "宏安全模式：禁用逐图形/圆弧宏，保留标准 C 闪光与 G36/圆弧压缩"
+            )
         if package_region_protected:
             # Whole-package G36 fallback must reach the target rewriter
             # untouched.  Disable every region-to-flash/shape shortcut so no
@@ -1722,7 +1767,7 @@ class CompressionEngine:
             package_dcodes = conv_info.get("package_dcodes") or ()
             if package_dcodes:
                 used_apertures.update(int(d) for d in package_dcodes)
-            elif package_region_protected and not needs_convert:
+            elif (package_region_protected or package_evidence_present) and not needs_convert:
                 # Saved converted Gerber may define package macros anywhere in
                 # the stream.  Reserve the converter's macro range so Stage 4
                 # cannot redefine those D codes.
@@ -2573,6 +2618,7 @@ class CompressionEngine:
                     progress_cb=format_progress,
                     tolerance_um=float(opts.tolerance_um),
                     layer_encoding="gbk" if needs_convert else None,
+                    macro_safe=macro_safe_active,
                 )
             except TargetFormatError as exc:
                 raise ValueError(

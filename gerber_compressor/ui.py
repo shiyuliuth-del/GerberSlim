@@ -632,6 +632,8 @@ class MainWindow(QMainWindow):
         self.chk_strokes = QCheckBox("胶囊笔画还原为 D 码线")
         self.chk_merged = QCheckBox("合并图形等宽笔画还原")
         self.chk_compat = QCheckBox("兼容模式（慢）")
+        self.chk_package_safe = QCheckBox("封装安全模式（严格/低压缩）")
+        self.chk_macro_safe = QCheckBox("封装图纸禁用逐图形宏（推荐）")
         checks = QGridLayout()
         checks.setHorizontalSpacing(14)
         checks.setVerticalSpacing(6)
@@ -642,10 +644,14 @@ class MainWindow(QMainWindow):
         checks.addWidget(self.chk_strokes, 2, 0)
         checks.addWidget(self.chk_merged, 2, 1)
         checks.addWidget(self.chk_compat, 3, 0)
+        checks.addWidget(self.chk_package_safe, 3, 1)
+        checks.addWidget(self.chk_macro_safe, 4, 0)
         sl.addLayout(checks)
         for cb in (self.chk_lines, self.chk_arcs, self.chk_circles, self.chk_flashes,
-                   self.chk_strokes, self.chk_merged, self.chk_compat):
+                   self.chk_strokes, self.chk_merged, self.chk_compat,
+                   self.chk_package_safe):
             cb.setChecked(False)
+        self.chk_macro_safe.setChecked(True)
         for cb in (self.chk_lines, self.chk_arcs, self.chk_circles, self.chk_flashes,
                    self.chk_strokes, self.chk_merged):
             cb.setChecked(True)
@@ -664,6 +670,15 @@ class MainWindow(QMainWindow):
         self.chk_merged.setToolTip(
             "从整面 Merge 的复杂多边形中提取高收益多段等宽路径；\n"
             "还原结果会逐点校验边界偏差不超过几何容差，超限则保留原始区域"
+        )
+        self.chk_package_safe.setToolTip(
+            "默认关闭：保留 V23 的高压缩路径。\n"
+            "开启后每个封装只输出一个复合宏 Flash 或整包 G36，严格保证封装计数，但压缩率较低。"
+        )
+        self.chk_macro_safe.setToolTip(
+            "默认开启：在包含 Package_* / 127/128 / G_COMMON 的图纸中禁用逐图形宏化，\n"
+            "保留标准 C 闪光与 G36/圆弧压缩，避免逐多边形宏 Flash 放大封装计数；\n"
+            "取消勾选可完全回到 V23 逐图形宏逻辑。"
         )
 
 
@@ -1034,6 +1049,8 @@ class MainWindow(QMainWindow):
         self.chk_strokes.setChecked(bool(opts.recover_capsules))
         self.chk_merged.setChecked(bool(opts.recover_merged_strokes))
         self.chk_compat.setChecked(not bool(opts.fast_mode))
+        self.chk_package_safe.setChecked(bool(getattr(opts, "package_safe", False)))
+        self.chk_macro_safe.setChecked(bool(getattr(opts, "macro_safe", True)))
         self._update_format_capabilities()
         self._set_combo_arbitrary(
             self.workers_combo, int(opts.workers),
@@ -1345,6 +1362,12 @@ class MainWindow(QMainWindow):
         self.chk_strokes.setChecked(self.settings.value("strokes", True, type=bool))
         self.chk_merged.setChecked(self.settings.value("merged_strokes", True, type=bool))
         self.chk_compat.setChecked(self.settings.value("compat", False, type=bool))
+        self.chk_package_safe.setChecked(
+            self.settings.value("package_safe", False, type=bool)
+        )
+        self.chk_macro_safe.setChecked(
+            self.settings.value("macro_safe", True, type=bool)
+        )
         fmt = self.settings.value("output_format", DEFAULT_PROFILE_ID, type=str)
         if fmt not in PROFILES:
             fmt = DEFAULT_PROFILE_ID
@@ -1363,6 +1386,8 @@ class MainWindow(QMainWindow):
         self.settings.setValue("strokes", self.chk_strokes.isChecked())
         self.settings.setValue("merged_strokes", self.chk_merged.isChecked())
         self.settings.setValue("compat", self.chk_compat.isChecked())
+        self.settings.setValue("package_safe", self.chk_package_safe.isChecked())
+        self.settings.setValue("macro_safe", self.chk_macro_safe.isChecked())
         self.settings.setValue("output_format", self._format_profile_id())
         self.settings.setValue("workers", self.workers_combo.currentData())
         self.settings.setValue("memory", self.mem_combo.currentData())
@@ -1775,6 +1800,8 @@ class MainWindow(QMainWindow):
             chunk_size_mb=int(self.chunk_combo.currentData()),
             output_format=self._format_profile_id(),
             fast_mode=not self.chk_compat.isChecked(),
+            package_safe=self.chk_package_safe.isChecked(),
+            macro_safe=self.chk_macro_safe.isChecked(),
         )
 
     # ------------------------------------------------------------------
@@ -1964,6 +1991,7 @@ class MainWindow(QMainWindow):
             self.workers_combo, self.mem_combo, self.chunk_combo,
             self.chk_lines, self.chk_arcs, self.chk_circles, self.chk_flashes,
             self.chk_strokes, self.chk_merged, self.chk_compat,
+            self.chk_package_safe, self.chk_macro_safe,
         ):
             w.setEnabled(not busy)
         if not busy:

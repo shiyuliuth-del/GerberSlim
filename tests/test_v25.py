@@ -133,6 +133,67 @@ class StartupJsonV25Tests(unittest.TestCase):
             self.assertEqual(result.count("G36*"), 2)
             self.assertRegex(result, r"G0[23]")
 
+
+    def test_protected_zero_length_circular_stroke_stays_g36(self):
+        from gerber_compressor.target_format import (
+            rewrite_gerber, validate_custom_rs274x,
+        )
+        text = (
+            "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n"
+            "G04 GERBERSLIM PACKAGE PROTECT 1*\n"
+            "%ADD10C,0.6*%\nD10*\nX0Y0D02*\nX0Y0D01*\nM02*\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "zero.gbr"
+            out = d / "out.gbr"
+            inp.write_text(text, encoding="ascii")
+            rewrite_gerber(str(inp), str(out), "custom")
+            validate_custom_rs274x(str(out))
+            result = out.read_bytes().decode("gbk")
+            self.assertEqual(result.count("D03*"), 0)
+            self.assertEqual(result.count("%AMMACRO"), 0)
+            self.assertEqual(result.count("G36*"), 1)
+            self.assertRegex(result, r"G0[23]")
+
+
+    def test_p_aperture_accepts_two_parameter_form(self):
+        from gerber_compressor.target_format import (
+            rewrite_gerber, validate_custom_rs274x,
+        )
+        text = (
+            "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n"
+            "%ADD10P,1X6*%\nD10*\nX0Y0D03*\nM02*\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "p.gbr"
+            out = d / "out.gbr"
+            inp.write_text(text, encoding="ascii")
+            rewrite_gerber(str(inp), str(out), "custom")
+            validate_custom_rs274x(str(out))
+            result = out.read_bytes().decode("gbk")
+            self.assertEqual(result.count("D03*"), 1)
+            self.assertEqual(result.count("%AMMACRO"), 1)
+            self.assertEqual(result.count("G36*"), 0)
+
+
+    def test_v23_exact_alias_disables_both_safety_modes(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            drawing = d / "drawing.gbr"
+            _small_gerber(drawing)
+            cfg_path = d / "GerberSlim.json"
+            cfg_path.write_text(json.dumps({
+                "input": drawing.name,
+                "v23_exact": True,
+                "package_safe": True,
+                "macro_safe": True,
+            }), encoding="utf-8")
+            cfg = load_startup_config(str(cfg_path))
+            self.assertFalse(cfg.options.package_safe)
+            self.assertFalse(cfg.options.macro_safe)
+
     def test_full_startup_settings_and_relative_paths(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -153,10 +214,14 @@ class StartupJsonV25Tests(unittest.TestCase):
                     "fit_arcs": True,
                     "fit_circles": True,
                     "flash_circles": False,
+                    "package_safe": True,
+                    "macro_safe": False,
                 },
             }), encoding="utf-8")
             cfg = load_startup_config(str(cfg_path))
             self.assertFalse(cfg.auto_start)
+            self.assertTrue(cfg.options.package_safe)
+            self.assertFalse(cfg.options.macro_safe)
             self.assertEqual(Path(cfg.output_path), d / "results" / "out.gbr")
             self.assertEqual(cfg.options.tolerance_um, 0.25)
             self.assertEqual(cfg.options.workers, 2)

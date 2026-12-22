@@ -367,6 +367,32 @@ def load_startup_config(path: str) -> AutoConfig:
         val = _first(source, (field_name,), _MISSING)
         if val is not _MISSING:
             opts_kwargs[field_name] = _as_bool(val, field_name)
+    package_safe = _first(
+        source,
+        (
+            "package_safe", "package_aware", "package_mode",
+            "封装安全", "封装计数安全", "封装安全模式",
+        ),
+        _MISSING,
+    )
+    if package_safe is not _MISSING:
+        opts_kwargs["package_safe"] = _as_bool(package_safe, "package_safe")
+    macro_safe = _first(
+        source,
+        (
+            "macro_safe", "no_polygon_macros", "no_shape_macros",
+            "禁用逐图形宏", "逐图形宏安全", "宏安全",
+        ),
+        _MISSING,
+    )
+    if macro_safe is not _MISSING:
+        opts_kwargs["macro_safe"] = _as_bool(macro_safe, "macro_safe")
+    v23_exact = _first(
+        source, ("v23_exact", "legacy_v23", "V23原始", "完全V23"), _MISSING
+    )
+    if v23_exact is not _MISSING and _as_bool(v23_exact, "v23_exact"):
+        opts_kwargs["macro_safe"] = False
+        opts_kwargs["package_safe"] = False
     # Also accept the common UI/CLI names for negated options.
     no_lines = _first(source, ("no_lines",), _MISSING)
     if no_lines is not _MISSING:

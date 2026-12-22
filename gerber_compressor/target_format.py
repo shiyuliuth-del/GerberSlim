@@ -705,6 +705,7 @@ def _scan_definitions(
     profile: OutputProfile,
     cancel_event=None,
     tolerance_um: float = 0.5,
+    macro_safe: bool = False,
 ) -> CustomDefinitionSet:
     """Scan only extended blocks for macro/aperture definitions (fast)."""
     unit_mm = 1.0
@@ -717,10 +718,12 @@ def _scan_definitions(
             raise TargetFormatError("中间 Gerber 为空")
         data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            protect_flashes = (
-                data.find(b"GERBERSLIM PACKAGE PROTECT 1") >= 0
-                or data.find(b"GERBERSLIM PACKAGE REGION BEGIN") >= 0
-            )
+            protect_flashes = False
+            if not macro_safe:
+                protect_flashes = (
+                    data.find(b"GERBERSLIM PACKAGE PROTECT 1") >= 0
+                    or data.find(b"GERBERSLIM PACKAGE REGION BEGIN") >= 0
+                )
             for raw_block in _iter_extended_blocks(data):
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError()
@@ -759,19 +762,33 @@ def _scan_definitions(
                         ku = kind_txt.upper()
                         if ku in ("C", "R", "O", "P"):
                             vals = _split_params(params_txt)
-                            expected_n = {"C": 1, "R": 2, "O": 2, "P": 3}[ku]
+                            expected_n = {"C": 1, "R": 2, "O": 2, "P": 2}[ku]
                             if len(vals) < expected_n:
                                 raise TargetFormatError(f"{ku} 光圈缺少参数")
-                            if len(vals) > expected_n:
+                            max_n = 3 if ku == "P" else expected_n
+                            if len(vals) > max_n:
                                 raise TargetFormatError(
                                     f"自定义RS-274X 不支持带孔/多余参数的 {ku} 光圈"
                                 )
                             if ku == "C":
-                                vals_mm = (vals[0] * unit_mm,)
+                                diam_mm = vals[0] * unit_mm
+                                # Values that serialize as 0.000000 must use
+                                # the single placeholder slot, not create a
+                                # duplicate zero-diameter aperture.
+                                if f"{diam_mm:.6f}" == "0.000000":
+                                    diam_mm = 0.0
+                                vals_mm = (diam_mm,)
                             elif ku in ("R", "O"):
                                 vals_mm = (vals[0] * unit_mm, vals[1] * unit_mm)
                             else:
-                                vals_mm = (vals[0] * unit_mm, vals[1], vals[2])
+                                # P accepts the standard 2-parameter form with
+                                # an implicit rotation of zero, or 3 explicit
+                                # parameters.
+                                vals_mm = (
+                                    vals[0] * unit_mm,
+                                    vals[1],
+                                    vals[2] if len(vals) == 3 else 0.0,
+                                )
                             info = ApertureInfo(num, ku, vals_mm)
                         else:
                             # Macro aperture reference; case-insensitive lookup.
@@ -876,7 +893,7 @@ def _scan_definitions(
             info.macro_name = new_name
             macro_lines.append(_render_macro_lines_custom(new_name, prims))
             macro_table.append((d, f"%ADD{d}{new_name}*%"))
-        elif info.kind in ("R", "P", "O") and not protect_flashes:
+        elif info.kind in ("R", "P", "O") and not protect_flashes and not macro_safe:
             converted = _macro_polygon_from_aperture(info, tolerance_um)
             if converted is not None:
                 new_name, prims = converted
@@ -1628,6 +1645,7 @@ class _Rewriter:
         progress_cb=None,
         tolerance_um: float = 0.5,
         layer_encoding: Optional[str] = None,
+        macro_safe: bool = False,
     ):
         self.in_path = in_path
         self.out_path = out_path
@@ -1708,6 +1726,7 @@ class _Rewriter:
         self._pushback: list[bytes] = []
         self._package_region_depth = 0
         self._package_protect_all = False
+        self._macro_safe = bool(macro_safe)
         self._id_xform = False
         self._fast_region_ok = False
         # Arc-bearing repeated-region macroization state (custom identity mode).
@@ -2773,10 +2792,16 @@ class _Rewriter:
                 if interp == 1:
                     if stx == tx and sty == ty:
                         if diam > 0.5e-9:
-                            self._ensure_out_aperture(
-                                self._layer_output_aperture(self.src_aperture)
-                            )
-                            self._emit_custom_flash(tx, ty)
+                            if (self._package_protect_all
+                                    or self._package_region_depth):
+                                self._emit_custom_circle_region(tx, ty, diam)
+                            else:
+                                self._ensure_out_aperture(
+                                    self._layer_output_aperture(
+                                        self.src_aperture
+                                    )
+                                )
+                                self._emit_custom_flash(tx, ty)
                     else:
                         self._emit_custom_capsule_region(stx, sty, tx, ty, diam)
                 else:
@@ -3270,6 +3295,8 @@ class _Rewriter:
     def _try_simple_polygon_macro(
         self, out_bytes: bytes, seg_pts: list[tuple[int, int]]
     ) -> bool:
+        if self._macro_safe:
+            return False
         if not (self.custom and self._fast_region_ok):
             return False
         if len(seg_pts) < 4 or seg_pts[0] != seg_pts[-1]:
@@ -3304,6 +3331,8 @@ class _Rewriter:
     def _try_arc_macro_region(
         self, out_bytes: bytes, pts: list[tuple[int, int]], segs: list
     ) -> bool:
+        if self._macro_safe:
+            return False
         if not (self.custom and self._fast_region_ok and self.tolerance_um > 0):
             return False
         if len(pts) < 4 or len(segs) != len(pts) - 1:
@@ -4113,7 +4142,7 @@ class _Rewriter:
                 return raw_list, None
 
     def _lower_region_to_macro(self, points: list[tuple[int, int]]) -> bool:
-        if self._package_region_depth or self._package_protect_all:
+        if self._macro_safe or self._package_region_depth or self._package_protect_all:
             return False
         verts = points[:-1]
         tverts = [
@@ -4171,6 +4200,7 @@ class _Rewriter:
                 self.defs = _scan_definitions(
                     self.in_path, self.profile, self.cancel,
                     tolerance_um=self.tolerance_um,
+                    macro_safe=self._macro_safe,
                 )
                 reserved_ds = [
                     d for d in self.defs.defs.keys()
@@ -4327,6 +4357,8 @@ class _Rewriter:
                                             layer_reset=False
                                         )
                                 continue
+                        if upper.startswith(b"G04 GERBERSLIM PACKAGE "):
+                            continue
                         if self.profile.allow_comments and not self.custom:
                             text = raw_s.decode("utf-8", "replace")
                             self._write_out(text)
@@ -4743,6 +4775,7 @@ def rewrite_gerber(
     progress_cb=None,
     tolerance_um: float = 0.5,
     layer_encoding: Optional[str] = None,
+    macro_safe: bool = False,
 ) -> OutputProfile:
     profile = get_profile(profile_id)
     if output_path == input_path:
@@ -4750,7 +4783,7 @@ def rewrite_gerber(
     rw = _Rewriter(
         input_path, output_path, profile, cancel_event, pause_event, log_cb,
         progress_cb, tolerance_um=tolerance_um,
-        layer_encoding=layer_encoding,
+        layer_encoding=layer_encoding, macro_safe=macro_safe,
     )
     try:
         rw.run()

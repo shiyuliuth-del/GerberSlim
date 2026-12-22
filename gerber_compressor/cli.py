@@ -51,6 +51,10 @@ def build_parser() -> argparse.ArgumentParser:
                    default="custom",
                    choices=("custom", "x1", "x2", "x3"),
                    help="输出 Gerber 版本格式：custom(默认 自定义RS-274X) / x1 / x2 / x3")
+    p.add_argument("--package-safe", action="store_true",
+                   help="严格封装安全：整包复合宏/整包 G36（默认关闭，优先压缩率）")
+    p.add_argument("--v23-exact", action="store_true",
+                   help="完全使用 V23 逻辑，允许逐图形宏化（压缩率最高，封装计数风险最高）")
     p.add_argument("--compat", action="store_true",
                    help="兼容模式：逐语句跟踪状态，速度较慢但覆盖更多非标准文件")
     p.add_argument("--force", action="store_true", help="覆盖已有输出")
@@ -87,6 +91,8 @@ def main(argv=None) -> int:
         gds_layers=args.gds_layers,
         output_format=args.output_format,
         fast_mode=not args.compat,
+        package_safe=bool(args.package_safe),
+        macro_safe=not bool(args.v23_exact),
     )
     try:
         options.validate()

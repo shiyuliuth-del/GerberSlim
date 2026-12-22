@@ -61,6 +61,7 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
             tolerance_um=0.5,
             output_format="custom",
             gds_layers="1",
+            package_safe=True,
         )
         opts.update(option_overrides)
         CompressionEngine(
@@ -531,6 +532,42 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
             self.assertEqual(_flash_count(sections["LayerB"]), 3)
             self.assertEqual(_region_count(sections["LayerB"]), 0)
 
+
+    def test_macro_safe_recompression_keeps_shape_macros_disabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "evidence.gds"
+            first = d / "first.gbr"
+            second = d / "second.gbr"
+            lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+            pkg = gdstk.Cell("Package_000001")
+            pkg.add(gdstk.rectangle((0, 0), (120, 80), layer=1, datatype=0))
+            pkg.add(gdstk.rectangle((20, 20), (40, 40), layer=1, datatype=0))
+            top = gdstk.Cell("TopCell")
+            for i in range(3):
+                top.add(gdstk.Reference(pkg, origin=(i * 1000, 0)))
+            lib.add(pkg, top)
+            lib.write_gds(str(inp))
+
+            opts = Options(
+                workers=1, chunk_size_mb=1, tolerance_um=0.5,
+                output_format="custom", gds_layers="1",
+                package_safe=False, macro_safe=True,
+            )
+            CompressionEngine(str(inp), str(first), opts, detect_hardware()).run()
+            converted = d / "first_converted.gbr"
+            self.assertIn(
+                "GERBERSLIM PACKAGE EVIDENCE 1",
+                converted.read_bytes().decode("ascii"),
+            )
+            self._run(converted, second, package_safe=False, macro_safe=True)
+            text = second.read_bytes().decode("gbk")
+            self.assertEqual(text.count("%AMMACRO"), 1)
+            self.assertEqual(text.count("D03*"), 3)
+            self.assertEqual(text.count("G36*"), 0)
+            self.assertEqual(_macros(text)[0][1], 2)
+            self.assertNotIn("GERBERSLIM", text)
+
     def test_unmacroizable_package_falls_back_to_whole_g36(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -715,6 +752,7 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
                 Options(
                     workers=1, chunk_size_mb=1, tolerance_um=0.5,
                     output_format="custom", gds_layers="1",
+                    package_safe=True,
                 ),
                 detect_hardware(),
                 log_cb=logs.append,
@@ -727,6 +765,100 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
             self.assertNotIn("GERBERSLIM", text)
             joined = "\n".join(logs)
             self.assertIn("整包安全模式", joined)
+
+
+    def test_default_v23_mode_uses_per_polygon_compression(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "v23.gds"
+            out = d / "v23.gbr"
+            lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+            pkg = gdstk.Cell("Package_000001")
+            pkg.add(gdstk.rectangle((0, 0), (120, 80), layer=1, datatype=0))
+            pkg.add(gdstk.rectangle((20, 20), (40, 40), layer=1, datatype=0))
+            top = gdstk.Cell("TopCell")
+            for i in range(3):
+                top.add(gdstk.Reference(pkg, origin=(i * 1000, 0)))
+            lib.add(pkg, top)
+            lib.write_gds(str(inp))
+
+            opts = Options(
+                workers=1, chunk_size_mb=1, tolerance_um=0.5,
+                output_format="custom", gds_layers="1",
+                package_safe=False, macro_safe=False,
+            )
+            CompressionEngine(str(inp), str(out), opts, detect_hardware()).run()
+            validate_custom_rs274x(str(out))
+            text = out.read_bytes().decode("gbk")
+            # V23-compatible path: repeated individual shapes are macroized or
+            # flashed independently instead of being grouped by package.
+            self.assertGreater(text.count("D03*"), 3)
+            self.assertGreaterEqual(text.count("G54D"), 2)
+            self.assertNotIn("GERBERSLIM", text)
+            macros = _macros(text)
+            self.assertTrue(macros)
+            self.assertTrue(all(count == 1 for _name, count in macros))
+
+
+    def test_macro_safe_keeps_v23_compression_without_shape_macros(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "macro_safe.gds"
+            out = d / "macro_safe.gbr"
+            lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+            pkg = gdstk.Cell("Package_000001")
+            pkg.add(gdstk.rectangle((0, 0), (120, 80), layer=1, datatype=0))
+            pkg.add(gdstk.rectangle((20, 20), (40, 40), layer=1, datatype=0))
+            top = gdstk.Cell("TopCell")
+            for i in range(3):
+                top.add(gdstk.Reference(pkg, origin=(i * 1000, 0)))
+            lib.add(pkg, top)
+            lib.write_gds(str(inp))
+
+            opts = Options(
+                workers=1, chunk_size_mb=1, tolerance_um=0.5,
+                output_format="custom", gds_layers="1",
+                package_safe=False, macro_safe=True,
+            )
+            CompressionEngine(str(inp), str(out), opts, detect_hardware()).run()
+            validate_custom_rs274x(str(out))
+            text = out.read_bytes().decode("gbk")
+            # Balanced mode groups repeated complete packages into one macro
+            # while suppressing per-member shape macros.
+            self.assertEqual(text.count("%AMMACRO"), 1)
+            self.assertEqual(text.count("D03*"), 3)
+            self.assertEqual(text.count("G36*"), 0)
+            self.assertEqual(_macros(text)[0][1], 2)
+
+
+    def test_balanced_mode_groups_100_identical_packages_without_size_regression(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "many.gds"
+            out = d / "many.gbr"
+            lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+            pkg = gdstk.Cell("Package_0001")
+            pkg.add(gdstk.rectangle((0, 0), (120, 80), layer=1, datatype=0))
+            pkg.add(gdstk.rectangle((20, 20), (40, 40), layer=1, datatype=0))
+            top = gdstk.Cell("TopCell")
+            for i in range(100):
+                top.add(gdstk.Reference(pkg, origin=(i * 1000, 0)))
+            lib.add(pkg, top)
+            lib.write_gds(str(inp))
+
+            opts = Options(
+                workers=1, chunk_size_mb=1, tolerance_um=0.5,
+                output_format="custom", gds_layers="1",
+                package_safe=False, macro_safe=True,
+            )
+            CompressionEngine(str(inp), str(out), opts, detect_hardware()).run()
+            validate_custom_rs274x(str(out))
+            text = out.read_bytes().decode("gbk")
+            self.assertEqual(text.count("%AMMACRO"), 1)
+            self.assertEqual(_macros(text)[0][1], 2)
+            self.assertEqual(text.count("D03*"), 100)
+            self.assertEqual(text.count("G36*"), 0)
+            self.assertLess(out.stat().st_size, 10_000)
 
     def test_converter_warns_when_no_package_cells_exist(self):
         with tempfile.TemporaryDirectory() as td:
@@ -745,6 +877,7 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
                 Options(
                     workers=1, chunk_size_mb=1, tolerance_um=0.5,
                     output_format="custom", gds_layers="1",
+                    package_safe=True,
                 ),
                 detect_hardware(),
                 log_cb=logs.append,

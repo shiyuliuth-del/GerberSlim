@@ -201,6 +201,13 @@ class Options:
     keep_gds_library: bool = False
     fast_mode: bool = True
     verbose: bool = False
+    # Opt-in V24+ package-aware safety.  The default is the V23-compatible
+    # per-polygon compression path for maximum compression ratio; enabling
+    # this keeps each package as one compound macro flash or whole-package G36.
+    package_safe: bool = False
+    # Keep V23 compression while suppressing per-shape macroization for
+    # package-bearing drawings.  Standard C flashes and G36/arcs stay enabled.
+    macro_safe: bool = True
 
     def validate(self) -> None:
         if not math.isfinite(self.tolerance_um) or self.tolerance_um < 0:

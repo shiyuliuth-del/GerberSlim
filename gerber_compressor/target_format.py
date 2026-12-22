@@ -1698,6 +1698,8 @@ class _Rewriter:
         self._seen_target_layers: set[str] = set()
         self.body_fp = None
         self._pushback: list[bytes] = []
+        self._package_region_depth = 0
+        self._package_protect_all = False
         self._id_xform = False
         self._fast_region_ok = False
         # Arc-bearing repeated-region macroization state (custom identity mode).
@@ -3655,12 +3657,13 @@ class _Rewriter:
         out_bytes = b"".join(out)
         handled_macro = False
         all_line = not seg_infos or all(info is None for info in seg_infos)
-        if all_line:
-            handled_macro = self._try_simple_polygon_macro(out_bytes, seg_pts)
-        elif self._arc_macro_enabled:
-            handled_macro = self._try_arc_macro_region(
-                out_bytes, seg_pts, seg_infos
-            )
+        if not self._package_region_depth and not self._package_protect_all:
+            if all_line:
+                handled_macro = self._try_simple_polygon_macro(out_bytes, seg_pts)
+            elif self._arc_macro_enabled:
+                handled_macro = self._try_arc_macro_region(
+                    out_bytes, seg_pts, seg_infos
+                )
         if not handled_macro:
             ce = self.custom_emitter
             if not ce.layer_header_written:
@@ -3948,14 +3951,15 @@ class _Rewriter:
         out_bytes = b"".join(out)
         handled_macro = False
         all_line = not seg_infos or all(info is None for info in seg_infos)
-        if all_line:
-            handled_macro = self._try_simple_polygon_macro(
-                out_bytes, seg_pts
-            )
-        elif self._arc_macro_enabled:
-            handled_macro = self._try_arc_macro_region(
-                out_bytes, seg_pts, seg_infos
-            )
+        if not self._package_region_depth and not self._package_protect_all:
+            if all_line:
+                handled_macro = self._try_simple_polygon_macro(
+                    out_bytes, seg_pts
+                )
+            elif self._arc_macro_enabled:
+                handled_macro = self._try_arc_macro_region(
+                    out_bytes, seg_pts, seg_infos
+                )
         if not handled_macro:
             ce = self.custom_emitter
             if not ce.layer_header_written:
@@ -4060,6 +4064,8 @@ class _Rewriter:
                 return raw_list, None
 
     def _lower_region_to_macro(self, points: list[tuple[int, int]]) -> bool:
+        if self._package_region_depth or self._package_protect_all:
+            return False
         verts = points[:-1]
         tverts = [
             (self._to_target(x, "x"), self._to_target(y, "y"))
@@ -4241,6 +4247,33 @@ class _Rewriter:
                                 reversed(_split_region_statements(block))
                             )
                     if upper.startswith(b"G04"):
+                        if self.custom:
+                            marker = (
+                                raw_s[3:].strip().rstrip(b"*").strip().upper()
+                            )
+                            if marker == b"GERBERSLIM PACKAGE PROTECT 1":
+                                self._package_protect_all = True
+                                self.flush_arc_macro_pending(
+                                    layer_reset=False
+                                )
+                                continue
+                            if marker == b"GERBERSLIM PACKAGE PROTECT 0":
+                                continue
+                            if marker == b"GERBERSLIM PACKAGE REGION BEGIN":
+                                if self._package_region_depth == 0:
+                                    self.flush_arc_macro_pending(
+                                        layer_reset=False
+                                    )
+                                self._package_region_depth += 1
+                                continue
+                            if marker == b"GERBERSLIM PACKAGE REGION END":
+                                if self._package_region_depth:
+                                    self._package_region_depth -= 1
+                                    if self._package_region_depth == 0:
+                                        self.flush_arc_macro_pending(
+                                            layer_reset=False
+                                        )
+                                continue
                         if self.profile.allow_comments and not self.custom:
                             text = raw_s.decode("utf-8", "replace")
                             self._write_out(text)

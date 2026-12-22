@@ -1388,6 +1388,8 @@ class CompressionEngine:
         )
         converted_path = ""
         input_path = source_path
+        conv_info: dict = {}
+        package_region_protected = False
         if needs_convert:
             if self._cancel.is_set():
                 raise EngineCancelled("用户已取消")
@@ -1479,6 +1481,10 @@ class CompressionEngine:
                             keep_library=self.options.keep_gds_library,
                             pause_event=self._pause,
                             layer_names=layer_names,
+                            package_mode=(
+                                get_profile(self.options.output_format).id
+                                == "custom"
+                            ),
                         )
                         break
                     except ConversionCancelled as exc:
@@ -1528,6 +1534,10 @@ class CompressionEngine:
                 raise ValueError(str(exc)) from exc
             if self._cancel.is_set():
                 raise EngineCancelled("用户已取消")
+            conv_info = info
+            package_region_protected = bool(
+                info.get("package_region_protected")
+            )
             log_stage(
                 conv_name,
                 f" 完成：{info['polygons']:,} 个多边形 · "
@@ -1548,6 +1558,23 @@ class CompressionEngine:
             }
             if forced:
                 opts = replace(opts, **forced)
+        if package_region_protected:
+            # Whole-package G36 fallback must reach the target rewriter
+            # untouched.  Disable every region-to-flash/shape shortcut so no
+            # member polygon can become an independent package flash.
+            opts = replace(
+                opts,
+                flash_circles=False,
+                fit_arcs=False,
+                fit_circles=False,
+                recover_capsules=False,
+                recover_merged_strokes=False,
+                simplify_lines=False,
+            )
+            self._log(
+                "检测到整包 G36 回退：Stage 4 保持区域原样，"
+                "避免封装成员图形被拆成独立 Flash"
+            )
         file_size = os.path.getsize(input_path)
         if file_size <= 0:
             raise ValueError("转换后的 Gerber 为空")
@@ -1674,6 +1701,9 @@ class CompressionEngine:
             # pure-D01 files.  Otherwise a generated aperture can redefine the
             # source aperture (e.g. D10) and corrupt every stroke using it.
             used_apertures = collect_aperture_ids(data, header_scan_limit)
+            package_dcodes = conv_info.get("package_dcodes") or ()
+            if package_dcodes:
+                used_apertures.update(int(d) for d in package_dcodes)
             aperture_widths = collect_aperture_diameters(
                 data, header_scan_limit,
                 header_state.format.decimals if header_state is not None else 6,
@@ -1783,7 +1813,10 @@ class CompressionEngine:
                 fit_arcs=opts.fit_arcs,
                 fit_circles=opts.fit_circles,
                 flash_circles=opts.flash_circles,
-                circle_flashes=(_profile.id == "custom"),
+                circle_flashes=(
+                    False if package_region_protected
+                    else _profile.id == "custom"
+                ),
                 recover_capsules=opts.recover_capsules,
                 recover_merged_strokes=opts.recover_merged_strokes,
                 max_contour_points=opts.max_contour_points,

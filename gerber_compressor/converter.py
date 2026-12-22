@@ -343,6 +343,323 @@ def _path_points(path, xf, ox: float = 0.0, oy: float = 0.0):
     return out
 
 
+
+_PACKAGE_PREFIX = "Package_"
+_PACKAGE_COORD_LIMIT = 10_000_000_000
+_PACKAGE_MAX_SEGMENTS = 5000
+_PACKAGE_DCODE_START = 11
+# Keep package macro D-codes below the range used for generated apertures by
+# Stage 4.  The engine raises its aperture base above this range, so
+# converter-emitted macros can never be redefined by chunk-local apertures.
+_PACKAGE_DCODE_END = 4000
+_PACKAGE_REGION_BEGIN = "G04 GERBERSLIM PACKAGE REGION BEGIN*"
+_PACKAGE_REGION_END = "G04 GERBERSLIM PACKAGE REGION END*"
+_PACKAGE_PROTECT_FLAG_0 = "G04 GERBERSLIM PACKAGE PROTECT 0*"
+_PACKAGE_PROTECT_FLAG_1 = "G04 GERBERSLIM PACKAGE PROTECT 1*"
+
+
+def _is_package_cell(cell) -> bool:
+    return bool(cell is not None and str(getattr(cell, "name", "")).startswith(_PACKAGE_PREFIX))
+
+
+def _ref_child_affines(parent_xf, ref):
+    """Yield the composed affine for every instance of one reference."""
+    ref_xf = _ref_affine(ref)
+    rep = getattr(ref, "repetition", None)
+    if not _has_repetition(rep):
+        yield _compose(parent_xf, ref_xf)
+        return
+    pa, pb, pc, pd, ptx, pty = parent_xf
+    ra, rb, rc, rd, rtx, rty = ref_xf
+    m00 = pa * ra + pb * rc
+    m01 = pa * rb + pb * rd
+    m10 = pc * ra + pd * rc
+    m11 = pc * rb + pd * rd
+    base_tx = pa * rtx + pb * rty + ptx
+    base_ty = pc * rtx + pd * rty + pty
+    for ox, oy in _iter_offsets(rep):
+        yield (
+            m00, m01, m10, m11,
+            base_tx + pa * ox + pb * oy,
+            base_ty + pc * ox + pd * oy,
+        )
+
+
+_PACKAGE_QUANT_EPS = 1e-6
+
+
+def _round_package_units(value: float) -> int:
+    """Round FS55 units with a tiny epsilon to absorb transform float noise.
+
+    A GDS library unit of 1e-6 m divided by 1e-9 yields 999.9999999999999,
+    which can put geometrically identical package vertices on opposite sides
+    of a half-grid boundary.  Snapping by 1e-6 unit (1e-11 mm) makes package
+    geometry and macro reuse deterministic.
+    """
+    if value >= 0.0:
+        return int(math.floor(value + 0.5 + _PACKAGE_QUANT_EPS))
+    return -int(math.floor(-value + 0.5 + _PACKAGE_QUANT_EPS))
+
+
+def _target_relative_polygon(pts, anchor):
+    """Quantize one polygon to FS55 units relative to a package origin.
+
+    Quantization is performed on the relative nanometre offset, not on each
+    absolute vertex followed by subtraction.  The latter turns harmless
+    floating-point jitter at half-grid positions into one-unit differences
+    between geometrically identical package instances, defeating macro reuse.
+    """
+    if pts is None:
+        return None
+    ax_nm = anchor[0] * 10
+    ay_nm = anchor[1] * 10
+    rel = []
+    for x, y in pts:
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ConversionError("GDS 坐标包含非有限数值（NaN/Inf）")
+        tx = _round_package_units((x - ax_nm) / 10.0)
+        ty = _round_package_units((y - ay_nm) / 10.0)
+        if abs(tx) >= _PACKAGE_COORD_LIMIT or abs(ty) >= _PACKAGE_COORD_LIMIT:
+            raise ConversionError(
+                "GDS 坐标超出 Gerber FSLAX55Y55 范围（±99999.99999 mm）"
+            )
+        point = (tx, ty)
+        if not rel or point != rel[-1]:
+            rel.append(point)
+    if len(rel) > 1 and rel[0] == rel[-1]:
+        rel.pop()
+    # gdstk.ellipse() and some circle generators emit a zero-area boundary
+    # that walks the perimeter out and back.  Collapse that palindromic
+    # double traversal to the intended filled outline instead of rejecting
+    # the whole package as non-simple.
+    n = len(rel)
+    if n >= 6 and n % 2 == 0:
+        mid = n // 2
+        if rel[mid] == rel[0] and all(
+            rel[mid + i] == rel[mid - i] for i in range(1, mid)
+        ):
+            rel = rel[:mid]
+    if len(rel) < 3:
+        return None
+    return tuple(rel)
+
+
+def _canonical_package_polygon(pts):
+    """Canonical start/winding for a translated package contour."""
+    n = len(pts)
+    if n < 3:
+        return None
+
+    def _norm(seq):
+        k = min(range(n), key=lambda i: seq[i])
+        return seq[k:] + seq[:k]
+
+    return min(_norm(pts), _norm(tuple(reversed(pts))))
+
+
+def _package_geometry_key(polygons):
+    keys = []
+    for pts in polygons:
+        key = _canonical_package_polygon(pts)
+        if key is not None:
+            keys.append(key)
+    if not keys:
+        return None
+    keys.sort()
+    return tuple(keys)
+
+
+def _format_package_macro_coord(value: int) -> str:
+    mm = int(value) * 1e-5
+    text = f"{mm:.6f}"
+    if text == "-0.000000":
+        text = "0.000000"
+    return text
+
+
+def _render_package_macro_lines(dcode: int, polygons):
+    lines = [f"%AMMACRO{dcode}*"]
+    try:
+        from .target_format import _polygon_is_simple
+    except Exception:  # pragma: no cover - target_format is optional here
+        _polygon_is_simple = None
+    for pts in polygons:
+        seq = list(pts)
+        if not seq:
+            raise ConversionError("封装宏轮廓为空")
+        if seq[0] != seq[-1]:
+            seq.append(seq[0])
+        segments = len(seq) - 1
+        if segments < 3 or segments > _PACKAGE_MAX_SEGMENTS:
+            raise ConversionError(
+                f"封装宏轮廓顶点数超出规范范围（{segments}，应为 3..5000）"
+            )
+        if len(set(seq[:-1])) != segments:
+            raise ConversionError("封装宏轮廓包含重复顶点")
+        if _polygon_is_simple is not None and not _polygon_is_simple(seq[:-1]):
+            raise ConversionError("封装宏轮廓自相交，无法生成 Primitive 4 宏")
+        coords = ",".join(
+            _format_package_macro_coord(v) for point in seq for v in point
+        )
+        lines.append(f"4,1,{segments},{coords},0*")
+    if len(lines) == 1:
+        raise ConversionError("封装没有可用的 Primitive 4 轮廓")
+    lines.append("%")
+    return lines
+
+
+class _PackageMacroRegistry:
+    """Package-macro D-code allocator shared by all output layers.
+
+    D-codes are disjoint from the converter's D10 placeholder and stay below
+    ``_PACKAGE_DCODE_END`` so Stage 4's generated apertures can be placed
+    above them.  Identical complete package geometry reuses one macro.
+    """
+
+    __slots__ = ("by_key", "next_dcode", "package_count")
+
+    def __init__(self):
+        self.by_key: dict = {}
+        self.next_dcode = _PACKAGE_DCODE_START
+        self.package_count = 0
+
+    def register(self, key, polygons):
+        """Return ``(dcode, lines, add_line)``; new definitions carry lines.
+
+        Returns ``None`` when the D-code budget is exhausted or the package
+        cannot be represented as one Primitive-4 macro; the caller must then
+        keep the whole package as protected ``G36`` regions.
+        """
+        dcode = self.by_key.get(key)
+        if dcode is not None:
+            return dcode, None, None
+        if self.next_dcode > _PACKAGE_DCODE_END:
+            return None
+        dcode = self.next_dcode
+        try:
+            lines = _render_package_macro_lines(dcode, polygons)
+        except ConversionError:
+            return None
+        self.next_dcode += 1
+        self.by_key[key] = dcode
+        return dcode, lines, f"%ADD{dcode}MACRO{dcode}*%"
+
+    def used_dcodes(self):
+        return sorted(self.by_key.values())
+
+
+def _collect_package_geometry(
+    cell, xf, layers, anchor, out, path, depth,
+    cancel_event, pause_event,
+):
+    """Flatten one package instance relative to its quantized origin."""
+    if cell.name in path:
+        raise ConversionError(f"GDS 层次存在循环引用：{cell.name}")
+    if depth > 512:
+        raise ConversionError("GDS 层次过深（超过 512 层）")
+    if cancel_event is not None and cancel_event.is_set():
+        raise ConversionCancelled()
+    path.add(cell.name)
+    try:
+        def add_points(pts, layer):
+            if layers is not None and layer not in layers:
+                return
+            rel = _target_relative_polygon(pts, anchor)
+            if rel is not None:
+                out.append(rel)
+
+        for poly in cell.polygons:
+            layer = int(poly.layer)
+            if layers is not None and layer not in layers:
+                continue
+            rep = getattr(poly, "repetition", None)
+            pts_base = _polygon_points(poly, xf)
+            if not _has_repetition(rep):
+                add_points(pts_base, layer)
+            else:
+                a, b2, c2, d2, _tx, _ty = xf
+                list_base = pts_base if isinstance(pts_base, list) else None
+                for ox, oy in _iter_offsets(rep):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ConversionCancelled()
+                    if ox or oy:
+                        if list_base is not None:
+                            dox = a * ox + b2 * oy
+                            doy = c2 * ox + d2 * oy
+                            pts = [(x + dox, y + doy) for x, y in list_base]
+                        else:
+                            pts = _polygon_points(poly, xf, ox, oy)
+                    else:
+                        pts = pts_base
+                    add_points(pts, layer)
+
+        for gpath in cell.paths:
+            layer_list = getattr(gpath, "layers", None)
+            if layers is not None:
+                if layer_list:
+                    if not any(int(x) in layers for x in layer_list):
+                        continue
+                elif int(getattr(gpath, "layer", 0)) not in layers:
+                    continue
+            rep = getattr(gpath, "repetition", None)
+            if not _has_repetition(rep):
+                for sub, layer, _datatype in _path_points(gpath, xf):
+                    add_points(sub, layer)
+            else:
+                base_polys = _path_polygons(gpath)
+                for ox, oy in _iter_offsets(rep):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ConversionCancelled()
+                    for poly in base_polys:
+                        pts = _polygon_points(poly, xf, ox, oy)
+                        if pts is not None:
+                            add_points(pts, int(poly.layer))
+
+        for ref in cell.references:
+            child = ref.cell
+            if (child is None or isinstance(child, str)
+                    or not hasattr(child, "polygons")):
+                continue
+            for child_xf in _ref_child_affines(xf, ref):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ConversionCancelled()
+                _collect_package_geometry(
+                    child, child_xf, layers, anchor, out, path, depth + 1,
+                    cancel_event, pause_event,
+                )
+    finally:
+        path.discard(cell.name)
+
+
+def _package_region_text(anchor, polygons, write_limit):
+    """Render one whole package as absolute FS46 ``G36`` regions."""
+    parts = [_PACKAGE_REGION_BEGIN + "\n"]
+    for rel in polygons:
+        ints = [((anchor[0] + x) * 10, (anchor[1] + y) * 10) for x, y in rel]
+        for x, y in ints:
+            if (x >= write_limit or x <= -write_limit
+                    or y >= write_limit or y <= -write_limit):
+                raise ConversionError(
+                    "GDS 坐标超出 Gerber 4.6 格式范围（±9999.999999 mm）"
+                )
+        x0, y0 = ints[0]
+        if len(ints) == 4:
+            (x1, y1), (x2, y2), (x3, y3) = ints[1], ints[2], ints[3]
+            parts.append(
+                f"G36*\nX{x0}Y{y0}D02*\n"
+                f"X{x1}Y{y1}D01*\nX{x2}Y{y2}D01*\n"
+                f"X{x3}Y{y3}D01*\nX{x0}Y{y0}D01*\nG37*\n"
+            )
+        else:
+            body = "".join([f"X{x}Y{y}D01*\n" for x, y in ints[1:]])
+            parts.append(
+                f"G36*\nX{x0}Y{y0}D02*\n{body}"
+                f"X{x0}Y{y0}D01*\nG37*\n"
+            )
+    parts.append(_PACKAGE_REGION_END + "\n")
+    return parts
+
+
 def _convert_named_layers(
     input_path: str,
     output_path: str,
@@ -352,6 +669,7 @@ def _convert_named_layers(
     cancel_event=None,
     keep_library: bool = False,
     pause_event=None,
+    package_mode: bool = False,
 ) -> dict:
     """Convert selected GDS/OAS layers into one multi-``%LN`` Gerber file.
 
@@ -380,6 +698,13 @@ def _convert_named_layers(
     total_skipped = 0
     first_info: dict = {}
     layer_summaries: list[dict] = []
+    package_registry = _PackageMacroRegistry() if package_mode else None
+    package_count = 0
+    package_macros = 0
+    package_regions = 0
+    package_dcodes: set[int] = set()
+    package_region_protected = False
+    flattened_package_mode = False
     read_chunk = 4 << 20
 
     safe_name = _safe_comment_name(os.path.basename(input_path))
@@ -421,6 +746,8 @@ def _convert_named_layers(
                         layers={layer},
                         keep_library=True,
                         pause_event=pause_event,
+                        package_mode=package_mode,
+                        package_registry=package_registry,
                     )
                 except ConversionCancelled:
                     raise
@@ -434,6 +761,18 @@ def _convert_named_layers(
                 total_polygons += layer_polygons
                 total_points += int(info.get("points", 0))
                 total_skipped += int(info.get("skipped", 0))
+                package_count += int(info.get("package_count", 0))
+                package_macros += int(info.get("package_macros", 0))
+                package_regions += int(info.get("package_regions", 0))
+                package_dcodes.update(info.get("package_dcodes", ()))
+                package_region_protected = (
+                    package_region_protected
+                    or bool(info.get("package_region_protected"))
+                )
+                flattened_package_mode = (
+                    flattened_package_mode
+                    or bool(info.get("flattened_package_mode"))
+                )
 
                 try:
                     name_bytes = name.encode("gbk")
@@ -517,6 +856,25 @@ def _convert_named_layers(
     if not keep_library:
         clear_library_cache()
     layer_names_text = "、".join(name for _, name in specs)
+    if package_mode and package_count:
+        log(
+            f"封装分组：{package_count:,} 个封装实例 · "
+            f"{package_macros:,} 个单 Flash 宏封装 · "
+            f"{package_regions:,} 个整包 G36 区域回退"
+        )
+    elif package_mode and flattened_package_mode:
+        log(
+            "未发现 Package_* 封装单元，但检测到封装边框层 127/共享封装引用："
+            "已启用整包安全模式，所有图形保持 G36 区域，不拆分逐多边形 Flash，"
+            "以保证机台封装计数。若需宏压缩，请在 RealDataAnalyse 勾选"
+            "“结果自动建Cell”后重新输出 OAS。"
+        )
+    elif package_mode:
+        log(
+            "未发现 Package_* 封装单元：输出按普通图形处理；若源数据已平铺，"
+            "机台封装计数可能无法保证。请在 RealDataAnalyse 勾选"
+            "“结果自动建Cell”后重新输出 OAS。"
+        )
     log(
         f"多图层转换完成：{len(specs)} 层（{layer_names_text}）· "
         f"{total_polygons:,} 个多边形 · {total_points:,} 点 · "
@@ -533,6 +891,12 @@ def _convert_named_layers(
         "output_size": out_size,
         "top_cell": first_info.get("top_cell", ""),
         "layers": layer_summaries,
+        "package_count": package_count,
+        "package_macros": package_macros,
+        "package_regions": package_regions,
+        "package_dcodes": sorted(package_dcodes),
+        "package_region_protected": package_region_protected,
+        "flattened_package_mode": flattened_package_mode,
     }
 
 
@@ -546,6 +910,8 @@ def convert_to_gerber(
     keep_library: bool = False,
     pause_event=None,
     layer_names=None,
+    package_mode: bool = False,
+    package_registry=None,
 ) -> dict:
     """Convert *input_path* (GDSII or OASIS) to a region Gerber file.
 
@@ -560,6 +926,7 @@ def convert_to_gerber(
             log_cb=log_cb, progress_cb=progress_cb,
             cancel_event=cancel_event, keep_library=keep_library,
             pause_event=pause_event,
+            package_mode=package_mode,
         )
     log = log_cb or (lambda message: None)
     progress = progress_cb or (lambda event: None)
@@ -604,6 +971,15 @@ def convert_to_gerber(
     total_points = 0
     skipped = 0
     last_layer = None
+    package_registry = (
+        package_registry if package_registry is not None
+        else (_PackageMacroRegistry() if package_mode else None)
+    )
+    package_count = 0
+    package_macros = 0
+    package_regions = 0
+    saw_package_border = False
+    saw_flattened_common = False
     # base = unit scale applied to every top-level cell.
     base = (scale, 0.0, 0.0, scale, 0.0, 0.0)
     write_limit = 10_000_000_000
@@ -736,8 +1112,85 @@ def convert_to_gerber(
             })
         flush_buffer()
 
+    def emit_package(cell, xf) -> None:
+        """Emit one outermost package as one compound macro flash or G36s."""
+        nonlocal total_polygons, total_points, skipped, last_layer
+        nonlocal package_count, package_macros, package_regions
+        nonlocal package_region_protected
+        anchor = (
+            _round_package_units(xf[4] / 10.0),
+            _round_package_units(xf[5] / 10.0),
+        )
+        if (abs(anchor[0]) >= _PACKAGE_COORD_LIMIT
+                or abs(anchor[1]) >= _PACKAGE_COORD_LIMIT):
+            raise ConversionError(
+                "GDS 坐标超出 Gerber FSLAX55Y55 范围（±99999.99999 mm）"
+            )
+        polygons = []
+        _collect_package_geometry(
+            cell, xf, layers, anchor, polygons, set(), 0,
+            cancel_event, pause_event,
+        )
+        if not polygons:
+            return
+        package_count += 1
+        key = _package_geometry_key(polygons)
+        registered = None
+        if package_registry is not None and key is not None:
+            registered = package_registry.register(key, polygons)
+        if registered is not None:
+            dcode, macro_lines, add_line = registered
+            if macro_lines is not None:
+                for line in macro_lines:
+                    out_append(line + "\n")
+                out_append(add_line + "\n")
+            ax = anchor[0] * 10
+            ay = anchor[1] * 10
+            if (ax >= write_limit or ax <= -write_limit
+                    or ay >= write_limit or ay <= -write_limit):
+                raise ConversionError(
+                    "GDS 坐标超出 Gerber 4.6 格式范围（±9999.999999 mm）"
+                )
+            out_append(f"G54D{dcode}*\nX{ax}Y{ay}D03*\n")
+            total_polygons += len(polygons)
+            total_points += sum(len(poly) for poly in polygons)
+            package_macros += 1
+            last_layer = None
+            flush_buffer()
+            if total_polygons & 0x3FFF == 0:
+                progress({
+                    "stage": "convert",
+                    "polygons": total_polygons,
+                    "points": total_points,
+                })
+            return
+
+        # Whole-package fallback: every polygon stays a G36 region and the
+        # markers prevent downstream per-polygon flash/macro splitting.
+        for line in _package_region_text(anchor, polygons, write_limit):
+            out_append(line)
+            if len(out_buf) >= 4096:
+                flush_buffer()
+        total_polygons += len(polygons)
+        total_points += sum(len(poly) for poly in polygons)
+        package_regions += 1
+        package_region_protected = True
+        last_layer = None
+        flush_buffer()
+        if total_polygons & 0x3FFF == 0:
+            progress({
+                "stage": "convert",
+                "polygons": total_polygons,
+                "points": total_points,
+            })
+
     def walk(cell, xf, depth: int) -> None:
-        nonlocal skipped
+        nonlocal skipped, saw_package_border, saw_flattened_common
+        if package_mode and _is_package_cell(cell):
+            if cancelled():
+                raise ConversionCancelled()
+            emit_package(cell, xf)
+            return
         if cell.name in path:
             raise ConversionError(f"GDS 层次存在循环引用：{cell.name}")
         if depth > 512:
@@ -750,6 +1203,8 @@ def convert_to_gerber(
                 check_cancel_periodic()
                 layer = int(poly.layer)
                 datatype = int(poly.datatype)
+                if layer in (127, 128):
+                    saw_package_border = True
                 if layers is not None and layer not in layers:
                     # Per-layer export: skip coordinate transforms/repetitions
                     # for unselected layers entirely.
@@ -778,6 +1233,12 @@ def convert_to_gerber(
             # GDS PATH elements are stroked with their width before export.
             for gpath in cell.paths:
                 check_cancel_periodic()
+                path_layers = getattr(gpath, "layers", None)
+                if path_layers:
+                    if any(int(x) in (127, 128) for x in path_layers):
+                        saw_package_border = True
+                elif int(getattr(gpath, "layer", 0)) in (127, 128):
+                    saw_package_border = True
                 if layers is not None:
                     layer_list = getattr(gpath, "layers", None)
                     if layer_list:
@@ -807,6 +1268,9 @@ def convert_to_gerber(
                         or not hasattr(child, "polygons")):
                     skipped += 1
                     continue
+                child_name = str(getattr(child, "name", ""))
+                if child_name.startswith(("G_COMMON", "G_DIE_", "G_DIE")):
+                    saw_flattened_common = True
                 ref_xf = _ref_affine(ref)
                 rep = ref.repetition
                 if not _has_repetition(rep):
@@ -833,6 +1297,9 @@ def convert_to_gerber(
         finally:
             path.discard(cell.name)
 
+    package_region_protected = False
+    flattened_package_mode = False
+    protect_flag_pos = None
     try:
         with open(tmp, "w", encoding="ascii", buffering=1 << 20) as f:
             safe_name = _safe_comment_name(os.path.basename(input_path))
@@ -842,6 +1309,9 @@ def convert_to_gerber(
             # fill does not use it.  D10 is therefore reserved and generated
             # apertures start above it.
             f.write("%ADD10C,0.001*%\nG54D10*\nG75*\nG01*\n")
+            if package_mode:
+                protect_flag_pos = f.tell()
+                f.write(_PACKAGE_PROTECT_FLAG_0 + "\n")
             for top in tops:
                 if cancelled():
                     raise ConversionCancelled()
@@ -849,6 +1319,17 @@ def convert_to_gerber(
             flush_buffer(force=True)
             if cancelled():
                 raise ConversionCancelled()
+            if (package_mode and package_count == 0 and protect_flag_pos is not None
+                    and (saw_package_border or saw_flattened_common)):
+                # Flattened RealData-style layout: package wrappers are gone,
+                # but package border/common-cell evidence remains.  Keeping
+                # every polygon as G36 lets the LDI machine group regions by
+                # package instead of counting each per-polygon Flash.
+                flattened_package_mode = True
+                package_region_protected = True
+                f.seek(protect_flag_pos)
+                f.write(_PACKAGE_PROTECT_FLAG_1 + "\n")
+                f.seek(0, os.SEEK_END)
             f.write("M02*\n")
         if cancelled():
             raise ConversionCancelled()
@@ -867,6 +1348,25 @@ def convert_to_gerber(
     out_size = os.path.getsize(output_path)
     if not keep_library:
         clear_library_cache()
+    if package_mode and package_count:
+        log(
+            f"封装分组：{package_count:,} 个封装实例 · "
+            f"{package_macros:,} 个单 Flash 宏封装 · "
+            f"{package_regions:,} 个整包 G36 区域回退"
+        )
+    elif package_mode and flattened_package_mode:
+        log(
+            "未发现 Package_* 封装单元，但检测到封装边框层 127/共享封装引用："
+            "已启用整包安全模式，所有图形保持 G36 区域，不拆分逐多边形 Flash，"
+            "以保证机台封装计数。若需宏压缩，请在 RealDataAnalyse 勾选"
+            "“结果自动建Cell”后重新输出 OAS。"
+        )
+    elif package_mode:
+        log(
+            "未发现 Package_* 封装单元：输出按普通图形处理；若源数据已平铺，"
+            "机台封装计数可能无法保证。请在 RealDataAnalyse 勾选"
+            "“结果自动建Cell”后重新输出 OAS。"
+        )
     log(f"转换完成：{total_polygons:,} 个多边形 · {total_points:,} 点 · {out_size / 1e6:.2f} MB")
     progress({"stage": "convert", "polygons": total_polygons, "points": total_points,
               "done": True, "output_size": out_size})
@@ -876,6 +1376,14 @@ def convert_to_gerber(
         "skipped": skipped,
         "output_size": out_size,
         "top_cell": tops[0].name if len(tops) == 1 else f"{tops[0].name}+{len(tops) - 1}",
+        "package_count": package_count,
+        "package_macros": package_macros,
+        "package_regions": package_regions,
+        "package_dcodes": (
+            package_registry.used_dcodes() if package_registry is not None else []
+        ),
+        "package_region_protected": package_region_protected,
+        "flattened_package_mode": flattened_package_mode,
     }
 
 

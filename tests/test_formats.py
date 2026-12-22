@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from gerber_compressor import __version__
 from gerber_compressor.engine import CompressionEngine
 from gerber_compressor.hardware import detect_hardware
 from gerber_compressor.model import Options
@@ -308,7 +309,10 @@ class ModernProfileTests(unittest.TestCase):
             _engine(inp, out2, "x2").run()
             text = out2.read_text("utf-8")
             self.assertIn("%LR90*%", text)
-            self.assertIn("%TF.GenerationSoftware,GerberSlim,GerberSlim,V23*%", text)
+            self.assertIn(
+                f"%TF.GenerationSoftware,GerberSlim,GerberSlim,{__version__}*%",
+                text,
+            )
             validate_target_file(str(out2), "x2")
 
     def test_x2_attributes_generation_md5_and_x3_stripping(self):
@@ -324,7 +328,10 @@ class ModernProfileTests(unittest.TestCase):
             inp.write_text(src, encoding="ascii")
             _engine(inp, out, "x2").run()
             text = out.read_text("utf-8")
-            self.assertIn("%TF.GenerationSoftware,GerberSlim,GerberSlim,V23*%", text)
+            self.assertIn(
+                f"%TF.GenerationSoftware,GerberSlim,GerberSlim,{__version__}*%",
+                text,
+            )
             self.assertIn("%TF.FileFunction,Copper,L1,Top*%", text)
             self.assertNotIn("%TF.MD5", text)
             ta = text.index("%TA.AperFunction,SMDPad,CuDef*%")

@@ -109,6 +109,30 @@ class StartupJsonV25Tests(unittest.TestCase):
                 cfg = load_startup_config(str(cfg_path))
                 self.assertEqual(cfg.auto_start, bool(value), alias)
 
+
+    def test_protected_standard_flashes_are_lowered_to_g36(self):
+        from gerber_compressor.target_format import (
+            rewrite_gerber, validate_custom_rs274x,
+        )
+        text = (
+            "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n"
+            "G04 GERBERSLIM PACKAGE PROTECT 1*\n"
+            "%ADD10C,0.5*%\n%ADD11R,0.2X0.1*%\n"
+            "D10*\nX0Y0D03*\nD11*\nX100000Y0D03*\nM02*\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "protected.gbr"
+            out = d / "out.gbr"
+            inp.write_text(text, encoding="ascii")
+            rewrite_gerber(str(inp), str(out), "custom")
+            validate_custom_rs274x(str(out))
+            result = out.read_bytes().decode("gbk")
+            self.assertEqual(result.count("D03*"), 0)
+            self.assertEqual(result.count("%AMMACRO"), 0)
+            self.assertEqual(result.count("G36*"), 2)
+            self.assertRegex(result, r"G0[23]")
+
     def test_full_startup_settings_and_relative_paths(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

@@ -1585,13 +1585,13 @@ class CompressionEngine:
             # member polygon can become an independent package flash.
             opts = replace(
                 opts,
-                flash_circles=False,
                 recover_capsules=False,
                 recover_merged_strokes=False,
             )
             self._log(
-                "检测到整包 G36 回退：Stage 4 禁用区域闪光化，"
-                "但保留线条简化与圆弧拟合，避免封装成员图形被拆成独立 Flash"
+                "检测到整包 G36 回退：Stage 4 仍可用标准光圈识别加速，"
+                "目标重写器会把 C/R/O/P 闪光降为 G36 区域；"
+                "仅封装复合宏保留一条 D03"
             )
         file_size = os.path.getsize(input_path)
         if file_size <= 0:
@@ -1836,10 +1836,7 @@ class CompressionEngine:
                 fit_arcs=opts.fit_arcs,
                 fit_circles=opts.fit_circles,
                 flash_circles=opts.flash_circles,
-                circle_flashes=(
-                    False if package_region_protected
-                    else _profile.id == "custom"
-                ),
+                circle_flashes=(_profile.id == "custom"),
                 recover_capsules=opts.recover_capsules,
                 recover_merged_strokes=opts.recover_merged_strokes,
                 max_contour_points=opts.max_contour_points,

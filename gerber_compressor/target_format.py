@@ -394,6 +394,8 @@ class ApertureInfo:
     params: tuple = ()
     macro_name: str = ""
     macro_primitives: list = field(default_factory=list)
+    source_kind: str = ""
+    source_params: tuple = ()
     raw_extra: bytes = b""
     attrs: tuple[str, ...] = ()
 
@@ -715,6 +717,10 @@ def _scan_definitions(
             raise TargetFormatError("中间 Gerber 为空")
         data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
+            protect_flashes = (
+                data.find(b"GERBERSLIM PACKAGE PROTECT 1") >= 0
+                or data.find(b"GERBERSLIM PACKAGE REGION BEGIN") >= 0
+            )
             for raw_block in _iter_extended_blocks(data):
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError()
@@ -870,7 +876,7 @@ def _scan_definitions(
             info.macro_name = new_name
             macro_lines.append(_render_macro_lines_custom(new_name, prims))
             macro_table.append((d, f"%ADD{d}{new_name}*%"))
-        elif info.kind in ("R", "P", "O"):
+        elif info.kind in ("R", "P", "O") and not protect_flashes:
             converted = _macro_polygon_from_aperture(info, tolerance_um)
             if converted is not None:
                 new_name, prims = converted
@@ -879,6 +885,8 @@ def _scan_definitions(
                 except TargetFormatError:
                     lines = None
                 if lines is not None:
+                    info.source_kind = info.kind
+                    info.source_params = tuple(info.params)
                     info.kind = "macro"
                     info.macro_name = new_name
                     info.macro_primitives = prims
@@ -2347,6 +2355,20 @@ class _Rewriter:
         ]
         self._emit_custom_points_region(pts)
 
+    def _emit_custom_circle_region(
+        self, cx: int, cy: int, diam_mm: float
+    ) -> None:
+        """Emit a standard circular flash as a two-arc filled G36 region."""
+        r = int(round(diam_mm * 0.5 * (10 ** self.target_dec)))
+        if r <= 0:
+            return
+        start = (cx + r, cy)
+        segments = [
+            ("G03", cx - r, cy, cx, cy),
+            ("G03", start[0], start[1], cx, cy),
+        ]
+        self._emit_custom_region_path(start, segments)
+
     def _emit_custom_region_path(self, start: tuple[int, int], segments: list) -> None:
         """Emit one single-contour custom G36/G37 region from lines/arcs."""
         if not segments:
@@ -2551,12 +2573,37 @@ class _Rewriter:
         if self.custom:
             if info is None:
                 raise TargetFormatError(f"闪光使用了未定义光圈 D{d}")
+            protected = bool(
+                self._package_protect_all or self._package_region_depth
+            )
             if info.kind == "C":
                 if abs(info.params[0]) < 0.5e-9:
                     return  # zero placeholder is not called
+                if protected:
+                    self._emit_custom_circle_region(
+                        tx, ty, float(info.params[0])
+                    )
+                    return
                 self._ensure_out_aperture(self._layer_output_aperture(d))
                 self._emit_custom_flash(tx, ty)
             elif info.kind == "macro":
+                if protected and info.source_kind in ("R", "O", "P"):
+                    if info.source_kind == "R":
+                        self._emit_custom_rect_region(
+                            tx, ty, info.source_params[0],
+                            info.source_params[1],
+                        )
+                    elif info.source_kind == "O":
+                        self._emit_custom_obround_region(
+                            tx, ty, info.source_params[0],
+                            info.source_params[1],
+                        )
+                    else:
+                        self._emit_custom_polygon_region(
+                            tx, ty, info.source_params[0],
+                            info.source_params[1], info.source_params[2],
+                        )
+                    return
                 self._ensure_out_aperture(self._layer_output_aperture(d))
                 self._emit_custom_flash(tx, ty)
             elif info.kind == "R":

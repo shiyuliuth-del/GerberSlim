@@ -53,6 +53,7 @@ from .inputs import is_gds_input
 from .layer_spec import LayerSpecError, normalize_layer_name, normalize_layer_specs
 from .model import CompressionResult, Options, Stats, format_duration
 from .profiles import DEFAULT_PROFILE_ID, PROFILE_ORDER, PROFILES, get_profile
+from .runlog import RunLog
 
 
 def _fmt_bytes(n: int) -> str:
@@ -480,6 +481,8 @@ class MainWindow(QMainWindow):
         self._layer_generation = 0
         self._layer_loaded = False
         self.settings = QSettings("GerberSlim", "GerberSlim")
+        self._run_log = RunLog()
+        self._run_log.open()
 
         self.setWindowTitle(f"{__app_name__} {__version__}")
         self.setMinimumSize(920, 640)
@@ -491,6 +494,13 @@ class MainWindow(QMainWindow):
         self._load_settings()
         self._refresh_hardware_labels()
         self._init_startup_config()
+        if self._run_log.available:
+            self._append_log(f"运行日志：{self._run_log.path}")
+        self._run_log.status(
+            "启动",
+            f"版本 {__version__} · 配置文件 "
+            f"{getattr(self._auto_config, 'config_path', '未使用')}",
+        )
 
     # ------------------------------------------------------------------
     # UI
@@ -1896,6 +1906,7 @@ class MainWindow(QMainWindow):
         else:
             self._append_log(f"输出：{out}")
         self._append_log(f"输出 Gerber 版本：{get_profile(self._format_profile_id()).label}")
+        self._run_log.status("运行中", f"输入 {inp} · 输出 {out}")
         if auto:
             self._append_log(
                 "自动配置模式：已按启动 JSON 配置提交压缩任务"
@@ -1926,12 +1937,14 @@ class MainWindow(QMainWindow):
             thread.resume()
             self.pause_btn.setText("暂停")
             self.engine_label.setText("继续运行…")
+            self._run_log.status("继续运行")
             self.engine_label.setToolTip("")
             self._append_log("已继续运行。")
         else:
             thread.pause()
             self.pause_btn.setText("继续")
             self.engine_label.setText("已暂停")
+            self._run_log.status("已暂停")
             self.engine_label.setToolTip("任务已暂停，点击“继续”恢复计算")
             self._append_log("已暂停，点击“继续”恢复计算。")
 
@@ -2089,6 +2102,9 @@ class MainWindow(QMainWindow):
             self.card_shapes.set_value(f"{st.get('flashes', 0):,} / {st.get('capsules', 0) + st.get('merged_strokes', 0):,}")
 
     def _append_log(self, message: str) -> None:
+        run_log = getattr(self, "_run_log", None)
+        if run_log is not None:
+            run_log.write(message)
         if not message:
             self.log_view.appendPlainText("")
             return
@@ -2162,6 +2178,11 @@ class MainWindow(QMainWindow):
             f"完成：{_fmt_bytes(result.input_size)} → {_fmt_bytes(result.output_size)}，"
             f"缩减 {result.ratio * 100:.2f}%，用时 {format_duration(result.elapsed_s)}"
         )
+        self._run_log.status(
+            "完成",
+            f"{result.output_path} · "
+            f"{_fmt_bytes(result.input_size)} → {_fmt_bytes(result.output_size)}",
+        )
         if result.gerber_version:
             self._append_log(f"Gerber 版本校验通过：{result.gerber_version}")
         if labeled is not None:
@@ -2225,6 +2246,7 @@ class MainWindow(QMainWindow):
         self.engine_label.setText("失败")
         self.engine_label.setToolTip("")
         self._append_log("失败：\n" + message)
+        self._run_log.status("失败", message.splitlines()[0] if message else "")
         if self._auto_mode:
             self.engine_label.setToolTip("自动压缩失败，详见运行日志")
             return
@@ -2242,6 +2264,7 @@ class MainWindow(QMainWindow):
         self.engine_label.setText("已取消")
         self.engine_label.setToolTip("")
         self._append_log("已取消：后台计算已终止，最终压缩输出未写入。")
+        self._run_log.status("已取消")
 
     def _on_thread_finished(self) -> None:
         self._elapsed_timer.stop()
@@ -2299,6 +2322,8 @@ class MainWindow(QMainWindow):
             if self.thread is None or not self.thread.isRunning():
                 self._save_settings()
                 self._clear_library_cache(blocking=False)
+                self._run_log.status("退出", "压缩中直接退出")
+                self._run_log.close()
                 event.accept()
                 return
             event.ignore()
@@ -2324,6 +2349,8 @@ class MainWindow(QMainWindow):
             return
         self._save_settings()
         self._clear_library_cache(blocking=False)
+        self._run_log.status("退出")
+        self._run_log.close()
         event.accept()
 
 

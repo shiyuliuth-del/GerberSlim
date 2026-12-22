@@ -200,11 +200,11 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
             lib.write_gds(str(inp))
 
             text = self._run(inp, out)
-            # Base + two repetitions + one rotated/mirrored instance.
-            self.assertEqual(text.count("D03*"), 4)
-            self.assertEqual(text.count("G36*"), 0)
-            # Rotation/mirror is baked into a second macro variant.
-            self.assertEqual(text.count("%AMMACRO"), 2)
+            # Base + two repetitions share one macro (3 reuses).  The unique
+            # rotated/mirrored instance stays an optimized whole-package G36.
+            self.assertEqual(text.count("D03*"), 3)
+            self.assertEqual(text.count("%AMMACRO"), 1)
+            self.assertEqual(text.count("G36*"), 2)
 
 
     def test_macro_flash_geometry_matches_flattened_packages(self):
@@ -342,6 +342,195 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
             macros = _macros(text)
             self.assertGreaterEqual(macros[0][1], 2)
 
+
+    def test_unique_packages_stay_whole_g36_instead_of_bloating_macros(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "unique.gds"
+            out = d / "unique.gbr"
+            lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+            a = gdstk.Cell("Package_000001")
+            a.add(gdstk.rectangle((0, 0), (120, 80), layer=1, datatype=0))
+            a.add(gdstk.rectangle((20, 20), (40, 40), layer=1, datatype=0))
+            b = gdstk.Cell("Package_000002")
+            b.add(gdstk.rectangle((0, 0), (120, 80), layer=1, datatype=0))
+            b.add(gdstk.rectangle((60, 20), (90, 50), layer=1, datatype=0))
+            top = gdstk.Cell("TopCell")
+            top.add(gdstk.Reference(a, origin=(0, 0)))
+            top.add(gdstk.Reference(b, origin=(1000, 0)))
+            lib.add(a, b, top)
+            lib.write_gds(str(inp))
+
+            text = self._run(inp, out)
+            self.assertEqual(text.count("D03*"), 0)
+            self.assertEqual(text.count("%AMMACRO"), 0)
+            self.assertEqual(text.count("G36*"), 4)
+            self.assertNotIn("GERBERSLIM", text)
+
+
+    def test_unique_package_g36_still_uses_arc_fitting(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "arcfit.gds"
+            out = d / "arcfit.gbr"
+            lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+            pkg = gdstk.Cell("Package_000001")
+            circle = [
+                (60 + 30 * math.cos(i * 2 * math.pi / 64),
+                 40 + 30 * math.sin(i * 2 * math.pi / 64))
+                for i in range(64)
+            ]
+            pkg.add(gdstk.Polygon(circle, layer=1, datatype=0))
+            top = gdstk.Cell("TopCell")
+            top.add(gdstk.Reference(pkg, origin=(0, 0)))
+            lib.add(pkg, top)
+            lib.write_gds(str(inp))
+
+            text = self._run(inp, out)
+            self.assertEqual(text.count("D03*"), 0)
+            self.assertEqual(text.count("%AMMACRO"), 0)
+            self.assertEqual(text.count("G36*"), 1)
+            self.assertRegex(text, r"G0[23]")
+
+
+    def test_same_cell_subgrid_origins_reuse_one_macro(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "jitter.gds"
+            out = d / "jitter.gbr"
+            lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+            pkg = gdstk.Cell("Package_000001")
+            pkg.add(gdstk.rectangle((0, 0), (120, 80), layer=1, datatype=0))
+            pkg.add(gdstk.rectangle((20, 20), (40, 40), layer=1, datatype=0))
+            top = gdstk.Cell("TopCell")
+            for ox in (0.0, 1.004, 2.006):
+                top.add(gdstk.Reference(pkg, origin=(ox, 0)))
+            lib.add(pkg, top)
+            lib.write_gds(str(inp))
+
+            text = self._run(inp, out)
+            self.assertEqual(text.count("D03*"), 3)
+            self.assertEqual(text.count("%AMMACRO"), 1)
+            self.assertEqual(text.count("G36*"), 0)
+
+    def test_mixed_hierarchy_and_flattened_geometry_gets_global_protection(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "mixed.gds"
+            out = d / "mixed.gbr"
+            lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+            pkg = gdstk.Cell("Package_000001")
+            pkg.add(gdstk.rectangle((0, 0), (120, 80), layer=1, datatype=0))
+            pkg.add(gdstk.rectangle((20, 20), (40, 40), layer=1, datatype=0))
+            top = gdstk.Cell("TopCell")
+            for i in range(3):
+                top.add(gdstk.Reference(pkg, origin=(i * 1000, 0)))
+            top.add(gdstk.rectangle((0, 2000), (300, 2100), layer=127, datatype=0))
+            top.add(gdstk.rectangle((10, 2010), (100, 2050), layer=1, datatype=0))
+            lib.add(pkg, top)
+            lib.write_gds(str(inp))
+
+            text = self._run(inp, out)
+            # Compound package flashes survive alongside the protected flat
+            # geometry; the direct polygon is not macroized/flashed.
+            self.assertEqual(text.count("%AMMACRO"), 1)
+            self.assertEqual(text.count("D03*"), 3)
+            self.assertEqual(text.count("G36*"), 1)
+            self.assertNotIn("GERBERSLIM", text)
+
+    def test_recompressing_converted_gerber_keeps_whole_package_g36(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "unique.gds"
+            first = d / "first.gbr"
+            second = d / "second.gbr"
+            lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+            pkg = gdstk.Cell("Package_000001")
+            pkg.add(gdstk.rectangle((0, 0), (120, 80), layer=1, datatype=0))
+            pkg.add(gdstk.rectangle((20, 20), (40, 40), layer=1, datatype=0))
+            top = gdstk.Cell("TopCell")
+            top.add(gdstk.Reference(pkg, origin=(0, 0)))
+            lib.add(pkg, top)
+            lib.write_gds(str(inp))
+
+            self._run(inp, first)
+            converted = d / "first_converted.gbr"
+            self.assertTrue(converted.exists())
+            self.assertIn(
+                "GERBERSLIM PACKAGE PROTECT 1",
+                converted.read_bytes().decode("ascii"),
+            )
+            self._run(converted, second)
+            text = second.read_bytes().decode("gbk")
+            self.assertEqual(text.count("D03*"), 0)
+            self.assertEqual(text.count("%AMMACRO"), 0)
+            self.assertEqual(text.count("G36*"), 2)
+            self.assertNotIn("GERBERSLIM", text)
+
+    def test_near_circle_arc_path_is_not_marked_verified(self):
+        from gerber_compressor.geometry import ParsedContour
+        from gerber_compressor.gconsistency import verify_path_contour
+        from gerber_compressor.model import Options
+        from gerber_compressor.region import optimize_contour
+
+        points = []
+        for i in range(128):
+            theta = i * 2 * math.pi / 128
+            radius = 100000 + 450 * math.cos(3 * theta)
+            points.append((
+                int(round(radius * math.cos(theta))),
+                int(round(radius * math.sin(theta))),
+            ))
+        contour = ParsedContour(points)
+        kind, shape = optimize_contour(
+            contour, 500.0,
+            Options(
+                fit_arcs=True, fit_circles=True,
+                flash_circles=False, circle_flashes=False,
+            ),
+        )
+        self.assertEqual(kind, "path")
+        self.assertFalse(bool(shape.stats.get("verified", False)))
+        ok, _deviation = verify_path_contour(shape, points, 500.0)
+        self.assertFalse(ok)
+
+
+    def test_protect_flag_is_reset_at_named_layer_boundary(self):
+        from gerber_compressor.target_format import rewrite_gerber
+
+        def rect(x, y):
+            return (
+                f"G36*\nG01X{x}Y{y}D02*\n"
+                f"X{x + 100000}Y{y}D01*\n"
+                f"X{x + 100000}Y{y + 50000}D01*\n"
+                f"X{x}Y{y + 50000}D01*\nX{x}Y{y}D01*\nG37*\n"
+            )
+
+        text = (
+            "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n"
+            "%LNLayerA*%\n%LPD*%\n"
+            "G04 GERBERSLIM PACKAGE PROTECT 1*\n"
+            + rect(0, 0)
+            + "%LNLayerB*%\n%LPD*%\n"
+            "G04 GERBERSLIM PACKAGE PROTECT 0*\n"
+            + rect(0, 100000) + rect(200000, 100000) + rect(400000, 100000)
+            + "M02*\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "layers.gbr"
+            out = d / "out.gbr"
+            inp.write_text(text, encoding="ascii")
+            rewrite_gerber(str(inp), str(out), "custom")
+            validate_custom_rs274x(str(out))
+            result = out.read_bytes().decode("gbk")
+            order, sections = _sections(result)
+            self.assertEqual(order, ["LayerA", "LayerB", "玻璃MARK"])
+            self.assertEqual(_flash_count(sections["LayerA"]), 0)
+            self.assertEqual(_region_count(sections["LayerA"]), 1)
+            self.assertEqual(_flash_count(sections["LayerB"]), 3)
+            self.assertEqual(_region_count(sections["LayerB"]), 0)
+
     def test_unmacroizable_package_falls_back_to_whole_g36(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -393,11 +582,14 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
             lib.write_gds(str(inp))
 
             old_end = converter._PACKAGE_DCODE_END
+            old_reuse = converter._PACKAGE_MACRO_MIN_REUSE
             converter._PACKAGE_DCODE_END = 11
+            converter._PACKAGE_MACRO_MIN_REUSE = 2
             try:
                 text = self._run(inp, out)
             finally:
                 converter._PACKAGE_DCODE_END = old_end
+                converter._PACKAGE_MACRO_MIN_REUSE = old_reuse
             # A and C share one macro (two flashes); B falls back to G36.
             self.assertEqual(text.count("D03*"), 2)
             self.assertEqual(text.count("%AMMACRO"), 1)

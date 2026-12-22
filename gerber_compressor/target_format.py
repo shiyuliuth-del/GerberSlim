@@ -2053,6 +2053,8 @@ class _Rewriter:
                     )
                 self._seen_target_layers.add(layer_name)
                 self.flush_arc_macro_pending(layer_reset=True)
+                self._package_protect_all = False
+                self._package_region_depth = 0
                 self.custom_macro_map.clear()
                 self._layer_aperture_map.clear()
                 self.pending_move = None
@@ -4258,6 +4260,10 @@ class _Rewriter:
                                 )
                                 continue
                             if marker == b"GERBERSLIM PACKAGE PROTECT 0":
+                                self.flush_arc_macro_pending(
+                                    layer_reset=False
+                                )
+                                self._package_protect_all = False
                                 continue
                             if marker == b"GERBERSLIM PACKAGE REGION BEGIN":
                                 if self._package_region_depth == 0:

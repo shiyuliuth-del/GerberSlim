@@ -12,6 +12,7 @@ from .engine import CompressionEngine, EngineCancelled
 from .hardware import detect_hardware
 from .inputs import is_gds_input
 from .model import Options, format_duration
+from .runlog import RunLog
 
 
 def _default_output(path: str) -> str:
@@ -53,6 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--compat", action="store_true",
                    help="兼容模式：逐语句跟踪状态，速度较慢但覆盖更多非标准文件")
     p.add_argument("--force", action="store_true", help="覆盖已有输出")
+    p.add_argument("--log", default=None,
+                   help="运行日志文件（默认与 exe/项目同目录的 GerberSlim.log）")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
@@ -92,9 +95,12 @@ def main(argv=None) -> int:
         return 2
 
     hw = detect_hardware()
+    runlog = RunLog(args.log).open()
+    runlog.status("启动", f"版本 {__version__} · 输入 {inp}")
     last = [0.0]
 
     def log(message: str) -> None:
+        runlog.write(message)
         if not args.quiet:
             print(f"[{time.strftime('%H:%M')}] {message}", flush=True)
 
@@ -130,13 +136,17 @@ def main(argv=None) -> int:
     try:
         result = engine.run()
     except EngineCancelled:
+        runlog.status("已取消")
         print("\n已取消", file=sys.stderr)
         return 130
     except KeyboardInterrupt:
         engine.cancel()
+        runlog.status("已取消", "键盘中断")
         print("\n已取消", file=sys.stderr)
         return 130
     except Exception as exc:
+        runlog.write(traceback.format_exc(), level="ERROR")
+        runlog.status("失败", f"{type(exc).__name__}: {exc}")
         if not args.quiet:
             traceback.print_exc()
         print(f"\n失败: {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -151,6 +161,10 @@ def main(argv=None) -> int:
             except Exception:
                 pass
         return 1
+    runlog.status(
+        "完成",
+        f"{out} · {result.output_size} bytes",
+    )
     if not args.quiet:
         print()
     print("完成")

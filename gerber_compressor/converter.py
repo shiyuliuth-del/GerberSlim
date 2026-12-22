@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import errno
 import gc
+import hashlib
 import math
 import os
 import re
 import threading
 import time
+from array import array
 from typing import Callable, Optional
 
 import numpy as np
@@ -352,10 +354,15 @@ _PACKAGE_DCODE_START = 11
 # Stage 4.  The engine raises its aperture base above this range, so
 # converter-emitted macros can never be redefined by chunk-local apertures.
 _PACKAGE_DCODE_END = 4000
+# Macroizing a package bypasses Stage 4 simplification/arc fitting.  Only
+# geometry reused at least this many times earns that trade-off; unique or
+# nearly-unique packages stay whole-package G36 regions.
+_PACKAGE_MACRO_MIN_REUSE = 3
 _PACKAGE_REGION_BEGIN = "G04 GERBERSLIM PACKAGE REGION BEGIN*"
 _PACKAGE_REGION_END = "G04 GERBERSLIM PACKAGE REGION END*"
 _PACKAGE_PROTECT_FLAG_0 = "G04 GERBERSLIM PACKAGE PROTECT 0*"
 _PACKAGE_PROTECT_FLAG_1 = "G04 GERBERSLIM PACKAGE PROTECT 1*"
+assert len(_PACKAGE_PROTECT_FLAG_0) == len(_PACKAGE_PROTECT_FLAG_1)
 
 
 def _is_package_cell(cell) -> bool:
@@ -457,6 +464,18 @@ def _canonical_package_polygon(pts):
     return min(_norm(pts), _norm(tuple(reversed(pts))))
 
 
+def _package_geometry_digest(key):
+    """Return a compact digest for one canonical package geometry."""
+    if key is None:
+        return None
+    h = hashlib.blake2b(digest_size=32)
+    for pts in key:
+        h.update(len(pts).to_bytes(4, "little"))
+        values = [v for point in pts for v in point]
+        h.update(array("q", values).tobytes())
+    return h.digest()
+
+
 def _package_geometry_key(polygons):
     keys = []
     for pts in polygons:
@@ -496,6 +515,11 @@ def _render_package_macro_lines(dcode: int, polygons):
             )
         if len(set(seq[:-1])) != segments:
             raise ConversionError("封装宏轮廓包含重复顶点")
+        area2 = 0
+        for (x1, y1), (x2, y2) in zip(seq, seq[1:]):
+            area2 += x1 * y2 - x2 * y1
+        if area2 == 0:
+            raise ConversionError("封装宏轮廓面积为零")
         if _polygon_is_simple is not None and not _polygon_is_simple(seq[:-1]):
             raise ConversionError("封装宏轮廓自相交，无法生成 Primitive 4 宏")
         coords = ",".join(
@@ -516,21 +540,28 @@ class _PackageMacroRegistry:
     above them.  Identical complete package geometry reuses one macro.
     """
 
-    __slots__ = ("by_key", "next_dcode", "package_count")
+    __slots__ = ("by_digest", "next_dcode")
 
     def __init__(self):
-        self.by_key: dict = {}
+        # Store only 32-byte digests, never the full quantized geometry of
+        # every macro.  128-bit collision probability is negligible and the
+        # first representative geometry defines the reusable macro.
+        self.by_digest: dict[bytes, int] = {}
         self.next_dcode = _PACKAGE_DCODE_START
-        self.package_count = 0
 
-    def register(self, key, polygons):
+    def get(self, digest):
+        return self.by_digest.get(digest)
+
+    def register(self, digest, polygons):
         """Return ``(dcode, lines, add_line)``; new definitions carry lines.
 
         Returns ``None`` when the D-code budget is exhausted or the package
         cannot be represented as one Primitive-4 macro; the caller must then
         keep the whole package as protected ``G36`` regions.
         """
-        dcode = self.by_key.get(key)
+        if digest is None:
+            return None
+        dcode = self.by_digest.get(digest)
         if dcode is not None:
             return dcode, None, None
         if self.next_dcode > _PACKAGE_DCODE_END:
@@ -541,11 +572,11 @@ class _PackageMacroRegistry:
         except ConversionError:
             return None
         self.next_dcode += 1
-        self.by_key[key] = dcode
+        self.by_digest[digest] = dcode
         return dcode, lines, f"%ADD{dcode}MACRO{dcode}*%"
 
     def used_dcodes(self):
-        return sorted(self.by_key.values())
+        return sorted(self.by_digest.values())
 
 
 def _collect_package_geometry(
@@ -557,8 +588,10 @@ def _collect_package_geometry(
         raise ConversionError(f"GDS 层次存在循环引用：{cell.name}")
     if depth > 512:
         raise ConversionError("GDS 层次过深（超过 512 层）")
+    _wait_pause_or_cancel(0.0, cancel_event, pause_event)
     if cancel_event is not None and cancel_event.is_set():
         raise ConversionCancelled()
+    checkpoint = [0]
     path.add(cell.name)
     try:
         def add_points(pts, layer):
@@ -569,6 +602,9 @@ def _collect_package_geometry(
                 out.append(rel)
 
         for poly in cell.polygons:
+            checkpoint[0] += 1
+            if checkpoint[0] & 0xFF == 0:
+                _wait_pause_or_cancel(0.0, cancel_event, pause_event)
             layer = int(poly.layer)
             if layers is not None and layer not in layers:
                 continue
@@ -616,6 +652,7 @@ def _collect_package_geometry(
                             add_points(pts, int(poly.layer))
 
         for ref in cell.references:
+            _wait_pause_or_cancel(0.0, cancel_event, pause_event)
             child = ref.cell
             if (child is None or isinstance(child, str)
                     or not hasattr(child, "polygons")):
@@ -631,9 +668,56 @@ def _collect_package_geometry(
         path.discard(cell.name)
 
 
+def _package_instance_cache_key(cell, xf):
+    """Identity of a repeated instance with the same local linear transform.
+
+    Translation is excluded: two placements of the same cell with the same
+    rotation/mirror/magnification have identical package-local geometry.
+    """
+    return (
+        id(cell),
+        round(xf[0], 9), round(xf[1], 9),
+        round(xf[2], 9), round(xf[3], 9),
+    )
+
+
+def _iter_package_instances(tops, base, cancel_event, pause_event):
+    """Yield every outermost ``Package_*`` instance as ``(cell, affine)``."""
+    def scan(cell, xf, depth, path):
+        _wait_pause_or_cancel(0.0, cancel_event, pause_event)
+        if cell.name in path:
+            raise ConversionError(f"GDS 层次存在循环引用：{cell.name}")
+        if depth > 512:
+            raise ConversionError("GDS 层次过深（超过 512 层）")
+        path.add(cell.name)
+        try:
+            for ref in cell.references:
+                _wait_pause_or_cancel(0.0, cancel_event, pause_event)
+                child = ref.cell
+                if (child is None or isinstance(child, str)
+                        or not hasattr(child, "polygons")):
+                    continue
+                for child_xf in _ref_child_affines(xf, ref):
+                    _wait_pause_or_cancel(0.0, cancel_event, pause_event)
+                    if _is_package_cell(child):
+                        yield child, child_xf
+                    else:
+                        yield from scan(child, child_xf, depth + 1, path)
+        finally:
+            path.discard(cell.name)
+
+    for top in tops:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ConversionCancelled()
+        if _is_package_cell(top):
+            yield top, base
+        else:
+            yield from scan(top, base, 0, set())
+
+
 def _package_region_text(anchor, polygons, write_limit):
-    """Render one whole package as absolute FS46 ``G36`` regions."""
-    parts = [_PACKAGE_REGION_BEGIN + "\n"]
+    """Yield one whole package as absolute FS46 ``G36`` regions."""
+    yield _PACKAGE_REGION_BEGIN + "\n"
     for rel in polygons:
         ints = [((anchor[0] + x) * 10, (anchor[1] + y) * 10) for x, y in rel]
         for x, y in ints:
@@ -645,19 +729,18 @@ def _package_region_text(anchor, polygons, write_limit):
         x0, y0 = ints[0]
         if len(ints) == 4:
             (x1, y1), (x2, y2), (x3, y3) = ints[1], ints[2], ints[3]
-            parts.append(
+            yield (
                 f"G36*\nX{x0}Y{y0}D02*\n"
                 f"X{x1}Y{y1}D01*\nX{x2}Y{y2}D01*\n"
                 f"X{x3}Y{y3}D01*\nX{x0}Y{y0}D01*\nG37*\n"
             )
         else:
             body = "".join([f"X{x}Y{y}D01*\n" for x, y in ints[1:]])
-            parts.append(
+            yield (
                 f"G36*\nX{x0}Y{y0}D02*\n{body}"
                 f"X{x0}Y{y0}D01*\nG37*\n"
             )
-    parts.append(_PACKAGE_REGION_END + "\n")
-    return parts
+    yield _PACKAGE_REGION_END + "\n"
 
 
 def _convert_named_layers(
@@ -862,14 +945,14 @@ def _convert_named_layers(
             f"{package_macros:,} 个单 Flash 宏封装 · "
             f"{package_regions:,} 个整包 G36 区域回退"
         )
-    elif package_mode and flattened_package_mode:
+    if package_mode and flattened_package_mode:
         log(
-            "未发现 Package_* 封装单元，但检测到封装边框层 127/共享封装引用："
-            "已启用整包安全模式，所有图形保持 G36 区域，不拆分逐多边形 Flash，"
+            "检测到未包裹的平铺图形/封装边框层 127/128/共享封装引用："
+            "已启用整包安全模式，相关图形保持 G36 区域，不拆分逐多边形 Flash，"
             "以保证机台封装计数。若需宏压缩，请在 RealDataAnalyse 勾选"
             "“结果自动建Cell”后重新输出 OAS。"
         )
-    elif package_mode:
+    elif package_mode and not package_count:
         log(
             "未发现 Package_* 封装单元：输出按普通图形处理；若源数据已平铺，"
             "机台封装计数可能无法保证。请在 RealDataAnalyse 勾选"
@@ -978,7 +1061,11 @@ def convert_to_gerber(
     package_count = 0
     package_macros = 0
     package_regions = 0
+    package_macro_digests: set[bytes] = set()
+    package_digest_cache: dict[tuple, bytes] = {}
+    package_geometry_stats: dict[bytes, tuple[int, int]] = {}
     saw_package_border = False
+    saw_unwrapped_geometry = False
     saw_flattened_common = False
     # base = unit scale applied to every top-level cell.
     base = (scale, 0.0, 0.0, scale, 0.0, 0.0)
@@ -1006,12 +1093,14 @@ def convert_to_gerber(
 
     def emit(pts, layer: int, datatype: int) -> None:
         nonlocal total_polygons, total_points, skipped, last_layer
+        nonlocal saw_unwrapped_geometry
         check_cancel_periodic()
         if layers is not None and layer not in layers:
             return
         if pts is None:
             skipped += 1
             return
+        saw_unwrapped_geometry = True
         key = (layer, datatype)
         if key != last_layer:
             out_append(f"G04 GDS layer {layer}/{datatype}*\n")
@@ -1126,6 +1215,31 @@ def convert_to_gerber(
             raise ConversionError(
                 "GDS 坐标超出 Gerber FSLAX55Y55 范围（±99999.99999 mm）"
             )
+        cache_key = _package_instance_cache_key(cell, xf)
+        cached_digest = package_digest_cache.get(cache_key)
+        if (cached_digest is not None
+                and cached_digest in package_macro_digests
+                and package_registry is not None):
+            dcode = package_registry.get(cached_digest)
+            if dcode is not None:
+                package_count += 1
+                ax = anchor[0] * 10
+                ay = anchor[1] * 10
+                if (ax >= write_limit or ax <= -write_limit
+                        or ay >= write_limit or ay <= -write_limit):
+                    raise ConversionError(
+                        "GDS 坐标超出 Gerber 4.6 格式范围（±9999.999999 mm）"
+                    )
+                out_append(f"G54D{dcode}*\nX{ax}Y{ay}D03*\n")
+                n_polys, n_points = package_geometry_stats.get(
+                    cached_digest, (0, 0)
+                )
+                total_polygons += n_polys
+                total_points += n_points
+                package_macros += 1
+                last_layer = None
+                flush_buffer()
+                return
         polygons = []
         _collect_package_geometry(
             cell, xf, layers, anchor, polygons, set(), 0,
@@ -1135,9 +1249,16 @@ def convert_to_gerber(
             return
         package_count += 1
         key = _package_geometry_key(polygons)
+        digest = _package_geometry_digest(key)
+        if digest is not None:
+            package_digest_cache[_package_instance_cache_key(cell, xf)] = digest
+            package_geometry_stats[digest] = (
+                len(polygons), sum(len(poly) for poly in polygons)
+            )
         registered = None
-        if package_registry is not None and key is not None:
-            registered = package_registry.register(key, polygons)
+        if (package_registry is not None and digest is not None
+                and digest in package_macro_digests):
+            registered = package_registry.register(digest, polygons)
         if registered is not None:
             dcode, macro_lines, add_line = registered
             if macro_lines is not None:
@@ -1297,6 +1418,107 @@ def convert_to_gerber(
         finally:
             path.discard(cell.name)
 
+    if package_mode:
+        # Count exact package-geometry reuse before emission.  Unique or
+        # barely-repeated packages stay as whole-package G36 regions, which
+        # Stage 4 can simplify and arc-fit; macroizing them would bypass that
+        # optimization and inflate the output.  Only genuinely reusable
+        # package geometry earns a compound macro.
+        try:
+            counts: dict[bytes, int] = {}
+            macro_ok: dict[bytes, bool] = {}
+            registered = (
+                set(package_registry.by_digest)
+                if package_registry is not None else set()
+            )
+            scanned = 0
+            for inst_cell, inst_xf in _iter_package_instances(
+                tops, base, cancel_event, pause_event
+            ):
+                if cancelled():
+                    raise ConversionCancelled()
+                scanned += 1
+                if scanned & 0x3FF == 0:
+                    progress({
+                        "stage": "convert",
+                        "packages_scanned": scanned,
+                    })
+                cache_key = _package_instance_cache_key(inst_cell, inst_xf)
+                digest = package_digest_cache.get(cache_key)
+                inst_polys = None
+                if digest is None:
+                    inst_anchor = (
+                        _round_package_units(inst_xf[4] / 10.0),
+                        _round_package_units(inst_xf[5] / 10.0),
+                    )
+                    if (abs(inst_anchor[0]) >= _PACKAGE_COORD_LIMIT
+                            or abs(inst_anchor[1]) >= _PACKAGE_COORD_LIMIT):
+                        raise ConversionError(
+                            "GDS 坐标超出 Gerber FSLAX55Y55 范围"
+                            "（±99999.99999 mm）"
+                        )
+                    inst_polys = []
+                    _collect_package_geometry(
+                        inst_cell, inst_xf, layers, inst_anchor, inst_polys,
+                        set(), 0, cancel_event, pause_event,
+                    )
+                    if inst_polys:
+                        digest = _package_geometry_digest(
+                            _package_geometry_key(inst_polys)
+                        )
+                    else:
+                        digest = b""
+                    package_digest_cache[cache_key] = digest
+                if not digest:
+                    continue
+                count = counts.get(digest, 0) + 1
+                counts[digest] = count
+                if (digest not in registered and count >= _PACKAGE_MACRO_MIN_REUSE
+                        and digest not in macro_ok):
+                    if inst_polys is None:
+                        inst_anchor = (
+                            _round_package_units(inst_xf[4] / 10.0),
+                            _round_package_units(inst_xf[5] / 10.0),
+                        )
+                        inst_polys = []
+                        _collect_package_geometry(
+                            inst_cell, inst_xf, layers, inst_anchor, inst_polys,
+                            set(), 0, cancel_event, pause_event,
+                        )
+                    try:
+                        lines = _render_package_macro_lines(0, inst_polys)
+                    except ConversionError:
+                        macro_ok[digest] = False
+                    else:
+                        macro_ok[digest] = True
+            remaining = (
+                max(0, _PACKAGE_DCODE_END - package_registry.next_dcode + 1)
+                if package_registry is not None else 0
+            )
+            eligible = []
+            for digest, count in counts.items():
+                if digest in registered:
+                    continue
+                if count < _PACKAGE_MACRO_MIN_REUSE:
+                    continue
+                if not macro_ok.get(digest, False):
+                    continue
+                eligible.append((count, digest))
+            eligible.sort(reverse=True)
+            selected = {digest for _count, digest in eligible[:remaining]}
+            package_macro_digests = registered | selected
+            log(
+                f"封装复用预扫描：{scanned:,} 个实例 · "
+                f"{len(counts):,} 种封装几何 · "
+                f"{len(selected):,} 种新宏 / "
+                f"{len(registered):,} 种已注册 · "
+                f"剩余 D 码 {remaining:,}"
+            )
+        except BaseException:
+            if not keep_library:
+                clear_library_cache()
+            raise
+
     package_region_protected = False
     flattened_package_mode = False
     protect_flag_pos = None
@@ -1319,17 +1541,25 @@ def convert_to_gerber(
             flush_buffer(force=True)
             if cancelled():
                 raise ConversionCancelled()
-            if (package_mode and package_count == 0 and protect_flag_pos is not None
-                    and (saw_package_border or saw_flattened_common)):
-                # Flattened RealData-style layout: package wrappers are gone,
-                # but package border/common-cell evidence remains.  Keeping
-                # every polygon as G36 lets the LDI machine group regions by
-                # package instead of counting each per-polygon Flash.
-                flattened_package_mode = True
-                package_region_protected = True
-                f.seek(protect_flag_pos)
-                f.write(_PACKAGE_PROTECT_FLAG_1 + "\n")
-                f.seek(0, os.SEEK_END)
+            needs_global_protect = package_region_protected
+            if package_mode and protect_flag_pos is not None:
+                flat_evidence = saw_package_border or saw_flattened_common
+                if package_count == 0 and flat_evidence:
+                    # Flattened RealData-style layout: package wrappers are
+                    # gone, but package border/common-cell evidence remains.
+                    flattened_package_mode = True
+                    needs_global_protect = True
+                elif saw_unwrapped_geometry and flat_evidence:
+                    # Mixed hierarchy + flattened members: protect all
+                    # unwrapped regions without disturbing existing compound
+                    # package flashes.
+                    flattened_package_mode = True
+                    needs_global_protect = True
+                if needs_global_protect:
+                    package_region_protected = True
+                    f.seek(protect_flag_pos)
+                    f.write(_PACKAGE_PROTECT_FLAG_1 + "\n")
+                    f.seek(0, os.SEEK_END)
             f.write("M02*\n")
         if cancelled():
             raise ConversionCancelled()
@@ -1354,14 +1584,14 @@ def convert_to_gerber(
             f"{package_macros:,} 个单 Flash 宏封装 · "
             f"{package_regions:,} 个整包 G36 区域回退"
         )
-    elif package_mode and flattened_package_mode:
+    if package_mode and flattened_package_mode:
         log(
-            "未发现 Package_* 封装单元，但检测到封装边框层 127/共享封装引用："
-            "已启用整包安全模式，所有图形保持 G36 区域，不拆分逐多边形 Flash，"
+            "检测到未包裹的平铺图形/封装边框层 127/128/共享封装引用："
+            "已启用整包安全模式，相关图形保持 G36 区域，不拆分逐多边形 Flash，"
             "以保证机台封装计数。若需宏压缩，请在 RealDataAnalyse 勾选"
             "“结果自动建Cell”后重新输出 OAS。"
         )
-    elif package_mode:
+    elif package_mode and not package_count:
         log(
             "未发现 Package_* 封装单元：输出按普通图形处理；若源数据已平铺，"
             "机台封装计数可能无法保证。请在 RealDataAnalyse 勾选"

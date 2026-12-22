@@ -616,9 +616,10 @@ def optimize_contour(
                     if options.flash_circles or getattr(options, "circle_flashes", False):
                         return "circle", circle
                     if options.fit_arcs:
-                        shape = circle_to_path(contour.points, circle)
-                        shape.stats["verified"] = True
-                        return "path", shape
+                        # Keep the real vertex radii: circle_to_path uses
+                        # actual contour endpoints, so the emitted arcs must
+                        # still pass _emit_verified_path's radius check.
+                        return "path", circle_to_path(contour.points, circle)
             elif kind == "capsule" and options.recover_capsules:
                 dx1, dy1, dx2, dy2, r = values
                 x1, y1, x2, y2 = x0 + dx1, y0 + dy1, x0 + dx2, y0 + dy2
@@ -637,9 +638,7 @@ def optimize_contour(
             if options.flash_circles or getattr(options, "circle_flashes", False):
                 return "circle", circle
             if options.fit_arcs:
-                shape = circle_to_path(contour.points, circle)
-                shape.stats["verified"] = True
-                return "path", shape
+                return "path", circle_to_path(contour.points, circle)
 
     if options.recover_capsules and n >= 8:
         capsule = fit_capsule(contour.points, tol_units)

@@ -10,3 +10,5 @@ venv/
 .gerberslim_*/
 out/
 output/
+
+GerberSlim.log

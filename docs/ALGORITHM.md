@@ -268,7 +268,9 @@ RDP 的迭代实现使用点到线段距离平方，阈值 `tol²`。关闭环�
    - `%LN` 切换时先把 pending 区域写回旧层，再清空 `_arc_templates`/`_arc_buckets`/`_arc_sig_disabled`/`_simple_buckets`/pending 计数/`custom_macro_map` 与层内光圈映射，避免后续层复用前一层的宏或近似模板。
    - GDS/OAS 转换合并输入显式指定 GBK 解码；重复净化层名不再静默合并；校验器在每个 `%LN` 处重置 `selected_ap`。
    - **封装级复合宏（V24）**：`converter.walk` 在最外层 `Package_*` 实例入口递归展开整包后代（共享 Cell、路径、重复、旋转/镜像/缩放），按量化封装原点把全部轮廓写入一个 Primitive-4 宏，每个实例只写一条 `D03`；完整局部几何相同才复用宏。封装宏占用 `D11..D4000`，引擎把 Stage 4 自动光圈基准提升到其后。不可宏化的整包（自相交/孔、>5000 段、D 码耗尽）整体回退 `G36`，并用 `G04 GERBERSLIM PACKAGE REGION BEGIN/END` 内部标记阻止 Stage 4/目标重写器拆成成员级 Flash；标记在最终输出中全部剥离。
-   - **平铺安全模式（V24）**：无 `Package_*` 但检测到层 `127`/`128` 封装/芯片边框或 `G_COMMON`/`G_DIE_*` 引用时，写入 `G04 GERBERSLIM PACKAGE PROTECT 1` 标记并关闭 Stage 4 区域拟合与目标逐多边形宏化，所有图形保持 `G36`，避免机台把同一封装的成员区域/Flash 误计为多个封装；无任何封装证据时保留原普通图形路径。
+   - **平铺安全模式（V24/V25）**：无 `Package_*` 但检测到层 `127`/`128` 封装/芯片边框或 `G_COMMON`/`G_DIE_*` 引用时，写入 `G04 GERBERSLIM PACKAGE PROTECT 1` 标记并关闭 Stage 4 区域闪光化与目标逐多边形宏化，相关图形保持 `G36`；V25 仍保留 `simplify_lines`/`fit_arcs`/`fit_circles`，因此 G36 内可继续圆弧拟合与简化。混合层级+平铺图形也会启用全局保护；`PROTECT 0` 与 `%LN` 层切换会复位。
+   - **封装宏复用阈值（V25）**：完整量化几何只出现 1–2 次的封装保持整包 G36，由 Stage 4 压缩；仅复用 ≥3 次的完整封装几何生成一个复合宏。预扫描用 32 字节摘要计数并验证宏可表示性，按共享注册表剩余 D 码选候选；相同 Cell+线性变换的重复实例复用摘要缓存。
+   - **启动 JSON 与日志（V25）**：GUI/CLI 从 exe/源码根目录读取 `GerberSlim.json` 等启动配置，`auto_start` 控制是否立即输出计算；运行状态与日志写入同目录唯一 `GerberSlim.log`，每次启动截断，目录不可写时回退 cwd/临时目录。详见 `docs/STARTUP_JSON_AND_LOG.md`。
 7. **GDS/OAS 多层 Gerber 合并（V21）**：
    - GUI 层表“多层Gerber”默认勾选；选中层（表格顺序/JSON 显式顺序）由
      `converter._convert_named_layers` 逐层调用单层转换，立即以

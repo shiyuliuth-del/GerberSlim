@@ -1073,6 +1073,18 @@ class EngineCancelled(RuntimeError):
     pass
 
 
+_PACKAGE_MARKER_TOKEN = b"GERBERSLIM PACKAGE "
+
+
+def _has_package_markers(path: str, limit: int = 1 << 20) -> bool:
+    """Detect GerberSlim's internal package-protection comments early."""
+    try:
+        with open(path, "rb") as f:
+            return _PACKAGE_MARKER_TOKEN in f.read(limit)
+    except OSError:
+        return False
+
+
 def _converted_path(output_path: str) -> str:
     root, ext = os.path.splitext(output_path)
     if root.lower().endswith("_compressed"):
@@ -1549,6 +1561,15 @@ class CompressionEngine:
             raise EngineCancelled("用户已取消")
         self._wait_if_paused()
 
+        if not needs_convert and not package_region_protected:
+            # Re-compressing a saved ``*_converted.gbr`` must not flash the
+            # protected whole-package regions into member D03s.
+            if _has_package_markers(input_path):
+                package_region_protected = True
+                self._log(
+                    "检测到整包保护标记：按整包 G36 安全模式重新压缩"
+                )
+
         opts, max_pending = effective_options(self.options, self.hw)
         _profile = get_profile(self.options.output_format)
         if _profile.disabled_options:
@@ -1565,15 +1586,12 @@ class CompressionEngine:
             opts = replace(
                 opts,
                 flash_circles=False,
-                fit_arcs=False,
-                fit_circles=False,
                 recover_capsules=False,
                 recover_merged_strokes=False,
-                simplify_lines=False,
             )
             self._log(
-                "检测到整包 G36 回退：Stage 4 保持区域原样，"
-                "避免封装成员图形被拆成独立 Flash"
+                "检测到整包 G36 回退：Stage 4 禁用区域闪光化，"
+                "但保留线条简化与圆弧拟合，避免封装成员图形被拆成独立 Flash"
             )
         file_size = os.path.getsize(input_path)
         if file_size <= 0:
@@ -1704,6 +1722,11 @@ class CompressionEngine:
             package_dcodes = conv_info.get("package_dcodes") or ()
             if package_dcodes:
                 used_apertures.update(int(d) for d in package_dcodes)
+            elif package_region_protected and not needs_convert:
+                # Saved converted Gerber may define package macros anywhere in
+                # the stream.  Reserve the converter's macro range so Stage 4
+                # cannot redefine those D codes.
+                used_apertures.update(range(11, 4001))
             aperture_widths = collect_aperture_diameters(
                 data, header_scan_limit,
                 header_state.format.decimals if header_state is not None else 6,

@@ -434,7 +434,14 @@ def load_startup_config(path: str) -> AutoConfig:
     overwrite_val = _first(source, ("overwrite", "force", "覆盖"), True)
     overwrite = _as_bool(overwrite_val, "overwrite")
     auto_val = _first(
-        source, ("auto_start", "auto_run", "autorun", "enabled", "自动开始", "自动压缩", "自动运行"), True
+        source,
+        (
+            "auto_start", "auto_run", "autorun", "enabled",
+            "auto_start_conversion", "start_immediately",
+            "run_on_start", "启动后直接开始", "自动开始", "自动压缩",
+            "自动运行", "直接开始输出", "启动后直接输出",
+        ),
+        True,
     )
     auto_start = _as_bool(auto_val, "auto_start")
     multi_val = _first(

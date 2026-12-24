@@ -128,6 +128,7 @@ class ResourceGuard:
         self._last_report_at = -1e18
         self._last_status_at = -1e18
         self._last_reason = ""
+        self._last_category = ""
         self._was_paused = False
         self._logged_resume = False
         self._primed_cpu = False
@@ -324,6 +325,7 @@ class ResourceGuard:
         elif self._was_paused:
             self._was_paused = False
             self._last_reason = ""
+            self._last_category = ""
             self._last_report_at = -1e18
             self._last_status_at = -1e18
             if not self._logged_resume:
@@ -339,20 +341,33 @@ class ResourceGuard:
             self.disk_floor = max(32 * MiB, min(512 * MiB, self.input_size // 20))
             self.disk_resume = int(self.disk_floor * 1.5)
 
+    def _reason_category(self) -> str:
+        cats = []
+        if self._mem_paused:
+            cats.append("memory")
+        if self._disk_paused:
+            cats.append("disk")
+        if self._cpu_paused:
+            cats.append("cpu")
+        return ",".join(cats)
+
     def report(self, reason: str) -> None:
         """Log/emit the current pause reason with separate UI/log cadence."""
         if not reason:
             return
         now = self._clock()
-        changed = reason != self._last_reason
+        category = self._reason_category()
+        changed = category != self._last_category
         if changed or now - self._last_report_at >= self.log_interval:
             self._last_report_at = now
             self._last_reason = reason
+            self._last_category = category
             self._log(
                 f"资源紧张，已暂停派发新任务并等待系统资源释放：{reason}"
             )
         if changed or now - self._last_status_at >= self.status_interval:
             self._last_status_at = now
+            self._last_category = category
             self._status_event(reason)
 
     def wait_ready(self) -> bool:

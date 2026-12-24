@@ -138,7 +138,7 @@ def _raw_region_last_axis(body: bytes, letter: int, default: int) -> int:
 
 def _copy_arc_region_raw(
     stream, state: GraphicsState, writer: OutputWriter, body: bytes,
-    m37, stats: Stats,
+    m37, stats: Stats, allow_multi: bool = False,
 ) -> bool:
     """Pass an unchanged multi-quadrant arc region through as raw bytes.
 
@@ -170,7 +170,7 @@ def _copy_arc_region_raw(
         # Only single-contour arc regions are guaranteed to be preserved
         # verbatim by optimize_contour; multi-contour blocks may contain
         # optimizable all-line contours and must use the general path.
-        if d02_count != 1 or d01_count == 0:
+        if (not allow_multi and d02_count != 1) or d01_count == 0:
             return False
     # Ensure the generated-output modal state matches the source immediately
     # before the raw bytes (only needed after an optimized/flash predecessor;
@@ -265,6 +265,24 @@ def _find_g37(data, pos: int, limit: int):
     return None
 
 
+def _contours_bbox_overlap(contours) -> bool:
+    boxes = []
+    for contour in contours:
+        pts = contour if isinstance(contour, (list, tuple)) else contour.points
+        if not pts:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        boxes.append((min(xs), min(ys), max(xs), max(ys)))
+    for i in range(len(boxes)):
+        ax0, ay0, ax1, ay1 = boxes[i]
+        for j in range(i + 1, len(boxes)):
+            bx0, by0, bx1, by1 = boxes[j]
+            if ax0 <= bx1 and bx0 <= ax1 and ay0 <= by1 and by0 <= ay1:
+                return True
+    return False
+
+
 def _fast_region(
     stream,
     state: GraphicsState,
@@ -341,6 +359,13 @@ def _fast_region(
                             exact = False
                             break
                         mask |= bit
+                    if exact and mask == 15 and axis_rectangle_order_ok(
+                            (pts4[0], pts4[1], pts4[2], pts4[3])):
+                        cx = (xmin + xmax) * 0.5
+                        cy = (ymin + ymax) * 0.5
+                        if (abs(cx - round(cx)) > tol_units
+                                or abs(cy - round(cy)) > tol_units):
+                            exact = False
                     if exact and mask == 15 and axis_rectangle_order_ok(
                             (pts4[0], pts4[1], pts4[2], pts4[3])):
                         rect = RectangleShape(
@@ -440,6 +465,18 @@ def _fast_region(
     if body.count(b"D01") + body.count(b"D02") != npoints:
         return None
     if body.count(b"*") != npoints:
+        return None
+
+    if len(contours) > 1 and _contours_bbox_overlap(contours):
+        if getattr(options, "reject_nested_contours", False):
+            raise RegionError(
+                "G36 区域包含嵌套或重叠轮廓（孔），自定义RS-274X 单轮廓区域"
+                "无法无损表示；请改用 Gerber X1/X2/X3 或先做布尔/拆孔处理"
+            )
+        if _copy_arc_region_raw(
+            stream, state, writer, body, m37, stats, allow_multi=True
+        ):
+            return 1
         return None
 
     emitted = 0
@@ -992,16 +1029,17 @@ def process_region(
     emitted = 0
     had_extended = False
     total_contours = 0
+    pending_contours = []
 
     def flush() -> None:
-        nonlocal current, emitted
+        nonlocal current
         if current is None:
             return
         contour = current.build()
         current = None
         if contour is None:
             return
-        emitted += _emit_contour(contour, writer, tol_units, options, stats, warnings)
+        pending_contours.append(contour)
 
     while True:
         statement_counter[0] += 1
@@ -1038,6 +1076,23 @@ def process_region(
             flush()
             if had_extended:
                 warnings.append("区域内部的扩展属性未被保留")
+            if (len(pending_contours) > 1
+                    and _contours_bbox_overlap(pending_contours)):
+                if getattr(options, "reject_nested_contours", False):
+                    raise RegionError(
+                        "G36 区域包含嵌套或重叠轮廓（孔），自定义RS-274X "
+                        "单轮廓区域无法无损表示；请改用 Gerber X1/X2/X3 "
+                        "或先做布尔/拆孔处理"
+                    )
+                raise RegionError(
+                    "G36 区域包含嵌套或重叠轮廓（孔），当前压缩路径无法"
+                    "无损保留填充语义"
+                )
+            for contour in pending_contours:
+                emitted += _emit_contour(
+                    contour, writer, tol_units, options, stats, warnings
+                )
+            pending_contours.clear()
             return emitted
 
         if p.eof:

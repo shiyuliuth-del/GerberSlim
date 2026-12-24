@@ -505,9 +505,13 @@ def fit_axis_rectangle(points: Sequence[Point], tol: float) -> Optional[Rectangl
         diff = (b - a) % 4
         if diff not in (1, 3):
             return None
+    cx = (x0 + x1) * 0.5
+    cy = (y0 + y1) * 0.5
+    if abs(cx - round(cx)) > tol or abs(cy - round(cy)) > tol:
+        return None
     return RectangleShape(
-        int(round((x0 + x1) * 0.5)),
-        int(round((y0 + y1) * 0.5)),
+        int(round(cx)),
+        int(round(cy)),
         float(x1 - x0),
         float(y1 - y0),
         {"residual": 0.0},

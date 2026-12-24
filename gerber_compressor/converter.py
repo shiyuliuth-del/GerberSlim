@@ -32,6 +32,10 @@ class ConversionCancelled(RuntimeError):
     pass
 
 
+class _PackageGeometryTooLarge(Exception):
+    pass
+
+
 def _looks_memory_error(exc: BaseException) -> bool:
     seen: set[int] = set()
     cur = exc
@@ -411,7 +415,7 @@ def _round_package_units(value: float) -> int:
     return -int(math.floor(-value + 0.5 + _PACKAGE_QUANT_EPS))
 
 
-def _target_relative_polygon(pts, anchor):
+def _target_relative_polygon(pts, anchor, origin_nm=None):
     """Quantize one polygon to FS55 units relative to a package origin.
 
     Quantization is performed on the relative nanometre offset, not on each
@@ -421,8 +425,12 @@ def _target_relative_polygon(pts, anchor):
     """
     if pts is None:
         return None
-    ax_nm = anchor[0] * 10
-    ay_nm = anchor[1] * 10
+    if origin_nm is not None:
+        ax_nm = float(origin_nm[0])
+        ay_nm = float(origin_nm[1])
+    else:
+        ax_nm = anchor[0] * 10
+        ay_nm = anchor[1] * 10
     rel = []
     for x, y in pts:
         if not (math.isfinite(x) and math.isfinite(y)):
@@ -438,17 +446,6 @@ def _target_relative_polygon(pts, anchor):
             rel.append(point)
     if len(rel) > 1 and rel[0] == rel[-1]:
         rel.pop()
-    # gdstk.ellipse() and some circle generators emit a zero-area boundary
-    # that walks the perimeter out and back.  Collapse that palindromic
-    # double traversal to the intended filled outline instead of rejecting
-    # the whole package as non-simple.
-    n = len(rel)
-    if n >= 6 and n % 2 == 0:
-        mid = n // 2
-        if rel[mid] == rel[0] and all(
-            rel[mid + i] == rel[mid - i] for i in range(1, mid)
-        ):
-            rel = rel[:mid]
     if len(rel) < 3:
         return None
     return tuple(rel)
@@ -499,13 +496,61 @@ def _format_package_macro_coord(value: int) -> str:
     return text
 
 
-def _render_package_macro_lines(dcode: int, polygons):
+def _simplify_macro_polygon(pts, tol_units: float):
+    """Return an RDP-simplified simple contour, or the original if unsafe."""
+    if tol_units <= 0.0 or len(pts) <= 3:
+        return pts
+    try:
+        from .geometry import rdp_closed
+        simplified = rdp_closed(list(pts), float(tol_units))
+    except Exception:
+        return pts
+    if len(simplified) < 3:
+        return pts
+    candidate = tuple(simplified)
+    if len(set(candidate)) != len(candidate):
+        return pts
+    area2 = 0
+    for (x1, y1), (x2, y2) in zip(candidate, candidate[1:] + candidate[:1]):
+        area2 += x1 * y2 - x2 * y1
+    if area2 == 0:
+        return pts
+    try:
+        from .target_format import _polygon_is_simple
+        if not _polygon_is_simple(candidate):
+            return pts
+    except Exception:
+        pass
+    return candidate
+
+
+def _estimate_package_v23_bytes(polygons) -> int:
+    """Rough lower-bound size of the V23/G36 or C-flash package path.
+
+    A dense polygon is likely to become a compact C flash after Stage 4;
+    small rectilinear polygons stay as G36 regions.  The estimate is used
+    only to reject clearly unprofitable compound macros in balanced mode.
+    """
+    total = 0
+    for pts in polygons:
+        n = len(pts)
+        if n >= 32:
+            total += 24
+        else:
+            total += n * 20 + 40
+    return total
+
+
+def _render_package_macro_lines(dcode: int, polygons, tolerance_um: float = 0.0):
     lines = [f"%AMMACRO{dcode}*"]
+    # FS55 unit = 0.01 um; use half of the user tolerance for macro RDP.
+    tol_units = max(0.0, float(tolerance_um)) * 0.5 * 100.0
     try:
         from .target_format import _polygon_is_simple
     except Exception:  # pragma: no cover - target_format is optional here
         _polygon_is_simple = None
     for pts in polygons:
+        pts = _simplify_macro_polygon(pts, tol_units)
         seq = list(pts)
         if not seq:
             raise ConversionError("封装宏轮廓为空")
@@ -543,7 +588,7 @@ class _PackageMacroRegistry:
     above them.  Identical complete package geometry reuses one macro.
     """
 
-    __slots__ = ("by_digest", "next_dcode")
+    __slots__ = ("by_digest", "next_dcode", "stats")
 
     def __init__(self):
         # Store only 32-byte digests, never the full quantized geometry of
@@ -551,11 +596,12 @@ class _PackageMacroRegistry:
         # first representative geometry defines the reusable macro.
         self.by_digest: dict[bytes, int] = {}
         self.next_dcode = _PACKAGE_DCODE_START
+        self.stats: dict[bytes, tuple[int, int]] = {}
 
     def get(self, digest):
         return self.by_digest.get(digest)
 
-    def register(self, digest, polygons):
+    def register(self, digest, polygons, tolerance_um: float = 0.0):
         """Return ``(dcode, lines, add_line)``; new definitions carry lines.
 
         Returns ``None`` when the D-code budget is exhausted or the package
@@ -571,7 +617,9 @@ class _PackageMacroRegistry:
             return None
         dcode = self.next_dcode
         try:
-            lines = _render_package_macro_lines(dcode, polygons)
+            lines = _render_package_macro_lines(
+                dcode, polygons, tolerance_um
+            )
         except ConversionError:
             return None
         self.next_dcode += 1
@@ -583,8 +631,8 @@ class _PackageMacroRegistry:
 
 
 def _collect_package_geometry(
-    cell, xf, layers, anchor, out, path, depth,
-    cancel_event, pause_event,
+    cell, xf, layers, anchor, origin_nm, out, path, depth,
+    cancel_event, pause_event, max_total_points: int = 0,
 ):
     """Flatten one package instance relative to its quantized origin."""
     if cell.name in path:
@@ -595,12 +643,17 @@ def _collect_package_geometry(
     if cancel_event is not None and cancel_event.is_set():
         raise ConversionCancelled()
     checkpoint = [0]
+    packet_points = [0]
     path.add(cell.name)
     try:
         def add_points(pts, layer):
             if layers is not None and layer not in layers:
                 return
-            rel = _target_relative_polygon(pts, anchor)
+            if max_total_points and pts is not None:
+                packet_points[0] += len(pts)
+                if packet_points[0] > max_total_points:
+                    raise _PackageGeometryTooLarge()
+            rel = _target_relative_polygon(pts, anchor, origin_nm)
             if rel is not None:
                 out.append(rel)
 
@@ -664,8 +717,9 @@ def _collect_package_geometry(
                 if cancel_event is not None and cancel_event.is_set():
                     raise ConversionCancelled()
                 _collect_package_geometry(
-                    child, child_xf, layers, anchor, out, path, depth + 1,
-                    cancel_event, pause_event,
+                    child, child_xf, layers, anchor, origin_nm, out, path,
+                    depth + 1, cancel_event, pause_event,
+                    max_total_points=max_total_points,
                 )
     finally:
         path.discard(cell.name)
@@ -757,6 +811,8 @@ def _convert_named_layers(
     pause_event=None,
     package_mode: bool = False,
     package_safe: bool = False,
+    macro_tolerance_um: float = 0.0,
+    macro_safe: bool = False,
 ) -> dict:
     """Convert selected GDS/OAS layers into one multi-``%LN`` Gerber file.
 
@@ -839,6 +895,8 @@ def _convert_named_layers(
                         package_mode=package_mode,
                         package_safe=package_safe,
                         package_registry=package_registry,
+                        macro_tolerance_um=macro_tolerance_um,
+                        macro_safe=macro_safe,
                     )
                 except ConversionCancelled:
                     raise
@@ -1020,6 +1078,8 @@ def convert_to_gerber(
     package_mode: bool = False,
     package_safe: bool = False,
     package_registry=None,
+    macro_tolerance_um: float = 0.0,
+    macro_safe: bool = False,
 ) -> dict:
     """Convert *input_path* (GDSII or OASIS) to a region Gerber file.
 
@@ -1036,6 +1096,8 @@ def convert_to_gerber(
             pause_event=pause_event,
             package_mode=package_mode,
             package_safe=package_safe,
+            macro_tolerance_um=macro_tolerance_um,
+            macro_safe=macro_safe,
         )
     log = log_cb or (lambda message: None)
     progress = progress_cb or (lambda event: None)
@@ -1057,6 +1119,12 @@ def convert_to_gerber(
         raise ConversionCancelled()
 
     tops = _select_tops(lib)
+    if (package_mode and not package_safe
+            and not any(_is_package_cell(c) for c in lib.cells)):
+        # Balanced macro safety only groups Package_* cells.  Without any
+        # package cell, keep the exact V23 conversion path (no extra markers
+        # or pre-scan) so flattened drawings cannot regress in size/chunking.
+        package_mode = False
     scale = float(lib.unit) / 1e-9  # user units -> nanometres
     layer_text = "全部" if layers is None else ",".join(str(x) for x in sorted(layers))
     if len(tops) == 1:
@@ -1274,7 +1342,9 @@ def convert_to_gerber(
                     )
                 out_append(f"G54D{dcode}*\nX{ax}Y{ay}D03*\n")
                 n_polys, n_points = package_geometry_stats.get(
-                    cached_digest, (0, 0)
+                    cached_digest, package_registry.stats.get(
+                        cached_digest, (0, 0)
+                    )
                 )
                 total_polygons += n_polys
                 total_points += n_points
@@ -1284,7 +1354,7 @@ def convert_to_gerber(
                 return
         polygons = []
         _collect_package_geometry(
-            cell, xf, layers, anchor, polygons, set(), 0,
+            cell, xf, layers, anchor, (xf[4], xf[5]), polygons, set(), 0,
             cancel_event, pause_event,
         )
         if not polygons:
@@ -1297,10 +1367,14 @@ def convert_to_gerber(
             package_geometry_stats[digest] = (
                 len(polygons), sum(len(poly) for poly in polygons)
             )
+            if package_registry is not None:
+                package_registry.stats[digest] = package_geometry_stats[digest]
         registered = None
         if (package_registry is not None and digest is not None
                 and digest in package_macro_digests):
-            registered = package_registry.register(digest, polygons)
+            registered = package_registry.register(
+                digest, polygons, macro_tolerance_um
+            )
         if registered is not None:
             dcode, macro_lines, add_line = registered
             if macro_lines is not None:
@@ -1491,6 +1565,8 @@ def convert_to_gerber(
         try:
             counts: dict[bytes, int] = {}
             macro_ok: dict[bytes, bool] = {}
+            macro_bytes: dict[bytes, int] = {}
+            macro_v23: dict[bytes, int] = {}
             registered = (
                 set(package_registry.by_digest)
                 if package_registry is not None else set()
@@ -1522,10 +1598,18 @@ def convert_to_gerber(
                             "（±99999.99999 mm）"
                         )
                     inst_polys = []
-                    _collect_package_geometry(
-                        inst_cell, inst_xf, layers, inst_anchor, inst_polys,
-                        set(), 0, cancel_event, pause_event,
-                    )
+                    try:
+                        _collect_package_geometry(
+                            inst_cell, inst_xf, layers, inst_anchor,
+                            (inst_xf[4], inst_xf[5]), inst_polys,
+                            set(), 0, cancel_event, pause_event,
+                            max_total_points=(
+                                0 if package_safe else 2_000_000
+                            ),
+                        )
+                    except _PackageGeometryTooLarge:
+                        package_digest_cache[cache_key] = b""
+                        continue
                     if inst_polys:
                         digest = _package_geometry_digest(
                             _package_geometry_key(inst_polys)
@@ -1546,15 +1630,24 @@ def convert_to_gerber(
                         )
                         inst_polys = []
                         _collect_package_geometry(
-                            inst_cell, inst_xf, layers, inst_anchor, inst_polys,
+                            inst_cell, inst_xf, layers, inst_anchor,
+                            (inst_xf[4], inst_xf[5]), inst_polys,
                             set(), 0, cancel_event, pause_event,
                         )
                     try:
-                        lines = _render_package_macro_lines(0, inst_polys)
+                        lines = _render_package_macro_lines(
+                            0, inst_polys, macro_tolerance_um
+                        )
                     except ConversionError:
                         macro_ok[digest] = False
                     else:
                         macro_ok[digest] = True
+                        macro_bytes[digest] = sum(
+                            len(line) + 2 for line in lines
+                        )
+                        macro_v23[digest] = _estimate_package_v23_bytes(
+                            inst_polys
+                        )
             remaining = (
                 max(0, _PACKAGE_DCODE_END - package_registry.next_dcode + 1)
                 if package_registry is not None else 0
@@ -1567,6 +1660,12 @@ def convert_to_gerber(
                     continue
                 if not macro_ok.get(digest, False):
                     continue
+                if not package_safe:
+                    # Balanced mode: skip a compound macro that is clearly
+                    # larger than the V23 C-flash/G36 path it replaces.
+                    if (count * macro_v23.get(digest, 0)
+                            <= macro_bytes.get(digest, 0) + count * 24):
+                        continue
                 eligible.append((count, digest))
             eligible.sort(reverse=True)
             selected = {digest for _count, digest in eligible[:remaining]}
@@ -1578,6 +1677,10 @@ def convert_to_gerber(
                 f"{len(registered):,} 种已注册 · "
                 f"剩余 D 码 {remaining:,}"
             )
+            # Release the potentially large pre-scan dictionaries before
+            # emission starts; only package_macro_digests is needed later.
+            del counts, macro_ok, macro_bytes, macro_v23
+            del eligible, selected, registered
         except BaseException:
             if not keep_library:
                 clear_library_cache()
@@ -1595,7 +1698,7 @@ def convert_to_gerber(
             # fill does not use it.  D10 is therefore reserved and generated
             # apertures start above it.
             f.write("%ADD10C,0.001*%\nG54D10*\nG75*\nG01*\n")
-            if package_mode:
+            if package_mode and package_safe:
                 protect_flag_pos = f.tell()
                 f.write(_PACKAGE_PROTECT_FLAG_0 + "\n")
             for top in tops:
@@ -1632,7 +1735,8 @@ def convert_to_gerber(
                         f.seek(protect_flag_pos)
                         f.write(_PACKAGE_PROTECT_FLAG_1 + "\n")
                         f.seek(0, os.SEEK_END)
-            if saw_package_cell or package_region_protected:
+            if ((saw_package_cell and (package_mode or macro_safe))
+                    or package_region_protected):
                 # Flattened border-only drawings intentionally keep the
                 # exact V23 stream (macro_safe is inactive there), so do not
                 # perturb chunk planning with an extra comment.

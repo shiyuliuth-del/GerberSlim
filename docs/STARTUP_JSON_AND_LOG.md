@@ -126,7 +126,8 @@ JSON 内的 `input`、`output`、`output_dir`、`layer_outputs` 相对路径都�
 | `keep_gds_library` | 布尔 | `false` | 转换后保留已解码的 GDS/OAS 库 |
 | `verbose` | 布尔 | `false` | 详细引擎日志 |
 | `package_safe` | 布尔 | `false` | 严格封装安全：每个封装一个复合宏或整包 G36（低压缩、计数最稳） |
-| `macro_safe` | 布尔 | `true` | 对含封装证据的图纸禁用逐图形宏；保留 C 闪光/G36/圆弧压缩 |
+| `package_group` | 布尔 | `true` | 重复完整 `Package_*` 封装整包宏分组（纯压缩/安全增益） |
+| `macro_safe` | 布尔 | `false` | 可选：对含封装证据的图纸禁用逐图形宏；保留 C 闪光/G36/圆弧压缩 |
 
 同时支持反向别名：`no_lines`、`no_arcs`、`no_circles`、`no_flashes`、
 `no_strokes`、`no_merged_strokes`。
@@ -138,11 +139,12 @@ JSON 内的 `input`、`output`、`output_dir`、`layer_outputs` 相对路径都�
 | 模式 | JSON | 行为 | 适用 |
 | --- | --- | --- | --- |
 | V23 原始 | `package_safe=false`, `macro_safe=false` | 完全保留 V23 逐图形宏化，压缩率最高，封装计数风险最高 | 只关心体积、可接受机台封装数异常 |
-| **平衡（默认）** | `package_safe=false`, `macro_safe=true` | 重复完整封装 → 一个整包复合宏；唯一封装 → V23 C/G36 流；禁用逐图形宏 | 压缩率优先，同时消除已知“逐图形宏 Flash”膨胀源 |
+| **压缩优先（默认）** | `package_safe=false`, `macro_safe=false`, `package_group=true` | 重复完整封装 → 整包复合宏；唯一/少量封装 → V23 逐图形压缩；无 Package_* 保持 V23 | 默认，保证压缩率不退化 |
+| 宏安全增强 | `package_safe=false`, `macro_safe=true` | 在上一行基础上禁用逐图形/圆弧宏，保留 C 闪光/G36 | 需要降低逐图形宏风险；部分矩形图纸可能变大 |
 | 严格安全 | `package_safe=true`（`macro_safe` 可忽略） | 每个封装一个复合宏 Flash 或整包 G36，禁止成员 D03 | 机台按所有 D03 统计封装、必须保证计数 |
-| V23 原始快捷 | `v23_exact=true` | 等价于 `package_safe=false`, `macro_safe=false` | 完全复现 V23 行为 |
+| V23 原始快捷 | `v23_exact=true` | 等价于 `package_safe=false`, `macro_safe=false`, `package_group=false` | 完全复现 V23 行为 |
 
-注意：平衡模式仍保留标准 C 光圈 D03 闪光。如果目标机台把主图层所有 D03（包括标准 C Flash）都计为封装，请使用严格安全模式。
+注意：压缩优先/宏安全模式仍保留标准 C 光圈 D03 闪光。如果目标机台把主图层所有 D03（包括标准 C Flash）都计为封装，请使用严格安全模式。`package_group` 可单独关闭重复封装整包宏分组。
 
 ---
 
@@ -260,7 +262,7 @@ GerberSlim V25 run log
 started=2026-12-22 12:00:00
 log=/path/to/GerberSlim.log
 ========================================================================
-2026-12-22 12:00:00 [STATUS] STATUS 启动 · 版本 V27 · 配置文件 /path/GerberSlim.json
+2026-12-22 12:00:00 [STATUS] STATUS 启动 · 版本 V28 · 配置文件 /path/GerberSlim.json
 2026-12-22 12:00:00 [INFO] 运行日志：/path/GerberSlim.log
 2026-12-22 12:00:01 [INFO] 加载启动配置：/path/GerberSlim.json
 ...

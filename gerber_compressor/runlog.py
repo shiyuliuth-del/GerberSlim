@@ -52,17 +52,53 @@ def _candidate_paths() -> list[str]:
     return out
 
 
+def _norm_path(path: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+
+def _same_path(a: str, b: str) -> bool:
+    if _norm_path(a) == _norm_path(b):
+        return True
+    try:
+        return os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 class RunLog:
     """Thread-safe, truncating, single-file run log."""
 
-    def __init__(self, path: Optional[str] = None):
+    def __init__(self, path: Optional[str] = None, protected_paths=None):
         self.path: Optional[str] = os.path.abspath(path) if path else None
         self._fp = None
         self._lock = threading.Lock()
+        self._protected: list[str] = []
+        self._pending: list[tuple[str, str, bool]] = []
+        self.update_protected(protected_paths or ())
+
+    def update_protected(self, paths) -> None:
+        for path in paths or ():
+            if not path:
+                continue
+            text = os.path.abspath(str(path))
+            if text not in self._protected:
+                self._protected.append(text)
+
+    def _is_protected(self, candidate: str) -> bool:
+        return any(_same_path(candidate, item) for item in self._protected)
 
     def open(self) -> "RunLog":
-        candidates = [os.path.abspath(self.path)] if self.path else _candidate_paths()
+        explicit = self.path is not None
+        candidates = [os.path.abspath(self.path)] if explicit else _candidate_paths()
         for candidate in candidates:
+            if self._is_protected(candidate):
+                continue
+            if explicit and os.path.exists(candidate):
+                # Existing source/config/output files must never be truncated.
+                # Explicit paths are still allowed when they are ordinary log
+                # paths (e.g. an existing GerberSlim.log).
+                if not candidate.lower().endswith((".log", ".txt")):
+                    continue
             try:
                 parent = os.path.dirname(candidate) or "."
                 os.makedirs(parent, exist_ok=True)
@@ -76,6 +112,10 @@ class RunLog:
             self.write(f"started={time.strftime('%Y-%m-%d %H:%M:%S')}", stamp=False)
             self.write(f"log={candidate}", stamp=False)
             self.write("=" * 72, stamp=False)
+            pending = self._pending
+            self._pending = []
+            for text, level, stamp in pending:
+                self.write(text, level=level, stamp=stamp)
             return self
         self._fp = None
         return self
@@ -86,9 +126,11 @@ class RunLog:
 
     def write(self, message: str = "", level: str = "INFO", *, stamp: bool = True) -> None:
         fp = self._fp
-        if fp is None:
-            return
         text = "" if message is None else str(message)
+        if fp is None:
+            if len(self._pending) < 5000:
+                self._pending.append((text, level, stamp))
+            return
         lines = text.splitlines() or [""]
         stamp_text = time.strftime("%Y-%m-%d %H:%M:%S")
         with self._lock:

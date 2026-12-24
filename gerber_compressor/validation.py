@@ -209,6 +209,9 @@ def validate_gerber_file(
     region_need_d02 = False
     seen_graphics_global = False
     cur_point_defined = False
+    notation = "A"
+    cur_x = 0.0
+    cur_y = 0.0
 
     def add_error(pos: int, message: str) -> None:
         if len(errors) < 20:
@@ -264,6 +267,12 @@ def validate_gerber_file(
                         if not _FS_RE.match(up):
                             add_error(pos, f"非法坐标格式: {cmd[:60]!r}")
                         else:
+                            m_any = re.match(
+                                rb"^FS[LTD]?([AI])(?:N\d+)?(?:G\d+)?"
+                                rb"X\d(\d)Y\d(\d)$", up
+                            )
+                            if m_any:
+                                notation = m_any.group(1).decode("ascii")
                             if strict:
                                 mfs = re.match(
                                     rb"^FSLA(?:N\d+)?(?:G\d+)?X\d(\d)Y\d(\d)$", up
@@ -455,11 +464,47 @@ def validate_gerber_file(
                         add_error(pos, f"选择了未定义的 Gerber 光圈 D{d}")
                 else:
                     add_error(pos, f"非法 D 代码 D{d:02d}")
+            if g in (1, 2, 3):
+                cur_interp = g
             if (x_s is not None or y_s is not None or i_s is not None
                     or j_s is not None) and not (seen_fs and seen_mo):
                 add_error(pos, "坐标操作出现在 %FS/%MO 格式与单位定义之前")
             if seen_graphic and not (seen_fs and seen_mo):
                 add_error(pos, "绘图操作出现在 %FS/%MO 定义之前")
+            if seen_fs and seen_mo and strict:
+                try:
+                    xv = float(x_s) if x_s is not None else None
+                    yv = float(y_s) if y_s is not None else None
+                    iv = float(i_s) if i_s is not None else None
+                    jv = float(j_s) if j_s is not None else None
+                except ValueError:
+                    xv = yv = iv = jv = None
+                nx = cur_x if xv is None else (
+                    cur_x + xv if notation == "I" else xv
+                )
+                ny = cur_y if yv is None else (
+                    cur_y + yv if notation == "I" else yv
+                )
+                if d == 2:
+                    cur_x, cur_y = nx, ny
+                elif d == 3:
+                    cur_x, cur_y = nx, ny
+                elif d == 1:
+                    interp = g if g in (1, 2, 3) else cur_interp
+                    if (interp in (2, 3) and seen_g75
+                            and iv is not None and jv is not None
+                            and (iv != 0.0 or jv != 0.0)):
+                        cx = cur_x + iv
+                        cy = cur_y + jv
+                        r1 = (iv * iv + jv * jv) ** 0.5
+                        r2 = ((nx - cx) ** 2 + (ny - cy) ** 2) ** 0.5
+                        if abs(r1 - r2) > 3.0:
+                            add_error(
+                                pos,
+                                "圆弧起终点到圆心半径不一致 "
+                                f"({r1:.3f} vs {r2:.3f})",
+                            )
+                    cur_x, cur_y = nx, ny
 
         if not seen_fs:
             add_error(pos if 'pos' in locals() else 0, "缺少 %FS 坐标格式定义")

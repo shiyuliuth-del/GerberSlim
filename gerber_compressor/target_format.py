@@ -912,8 +912,8 @@ def _scan_definitions(
                 # If rendering fails, leave original kind so _handle_flash
                 # falls back to the exact G36 region conversion path.
 
-    all_nums = [info.number for info in kept_order]
-    max_num = max(all_nums, default=9)
+    emitted_nums = [d for d, _line in c_lines + macro_table]
+    max_num = max(emitted_nums, default=9)
     def _free_d(start: int) -> int:
         candidate = max(10, int(start))
         while candidate in kept_defs and candidate < 9999:
@@ -938,7 +938,7 @@ def _scan_definitions(
             placeholder_d = _free_d(max(max_num, 9) + 1)
     else:
         placeholder_d = _free_d(max(max_num, 9) + 1)
-    if not kept_order:
+    if not c_lines and not macro_table and not zero_candidates:
         # Minimal compliant custom table: D10 mark circle + zero placeholder.
         c_lines.append((10, "%ADD10C,.600000*%"))
         placeholder_d = 11
@@ -3755,6 +3755,51 @@ class _Rewriter:
         self.region_count += 1
         return True
 
+    def _reject_nested_region_block(self, block: bytes) -> None:
+        if not self.custom:
+            return
+        d02_count = block.count(b"D02") + block.count(b"D2*")
+        if d02_count <= 1:
+            return
+        matches = re.findall(
+            rb"X([+-]?\d+)Y([+-]?\d+)D0?([12])\*", block
+        )
+        if not matches:
+            return
+        contours: list[list[tuple[int, int]]] = []
+        cur: list[tuple[int, int]] = []
+        for xs, ys, ds in matches:
+            point = (int(xs), int(ys))
+            if ds == b"2":
+                if cur:
+                    contours.append(cur)
+                cur = [point]
+            else:
+                if not cur:
+                    cur = [point]
+                elif point != cur[-1]:
+                    cur.append(point)
+        if cur:
+            contours.append(cur)
+        if len(contours) <= 1:
+            return
+        boxes = []
+        for pts in contours:
+            if len(pts) < 2:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            boxes.append((min(xs), min(ys), max(xs), max(ys)))
+        for i in range(len(boxes)):
+            ax0, ay0, ax1, ay1 = boxes[i]
+            for j in range(i + 1, len(boxes)):
+                bx0, by0, bx1, by1 = boxes[j]
+                if ax0 <= bx1 and bx0 <= ax1 and ay0 <= by1 and by0 <= ay1:
+                    raise TargetFormatError(
+                        "G36 区域包含嵌套或重叠轮廓（孔），自定义RS-274X "
+                        "单轮廓区域无法无损表示；请改用 X1/X2/X3 或先做布尔处理"
+                    )
+
     def _fast_region_block(self, block: bytes) -> bool:
         """Transform a whole G36..G37 block from the intermediate stream.
 
@@ -3766,6 +3811,7 @@ class _Rewriter:
         per-statement path; the caller then replays the block through the
         normal loop.
         """
+        self._reject_nested_region_block(block)
         fmt = self.src_state.format
         key = (self.src_state.unit_mm, fmt.x_dec, fmt.y_dec)
         if key != self._scale_key:
@@ -4203,8 +4249,9 @@ class _Rewriter:
                     macro_safe=self._macro_safe,
                 )
                 reserved_ds = [
-                    d for d in self.defs.defs.keys()
+                    d for d, _info in self.defs.defs.items()
                     if d != self.defs.placeholder_d
+                    and _info.kind not in ("R", "P", "O")
                 ]
                 # The minimal synthetic table (when the input has no %ADD at
                 # all) reserves D10 for its C aperture without adding an

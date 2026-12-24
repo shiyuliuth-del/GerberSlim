@@ -362,6 +362,7 @@ def load_startup_config(path: str) -> AutoConfig:
         "recover_merged_strokes",
         "keep_gds_library",
         "verbose",
+        "fill_closed_paths",
     )
     for field_name in bool_fields:
         val = _first(source, (field_name,), _MISSING)
@@ -377,6 +378,13 @@ def load_startup_config(path: str) -> AutoConfig:
     )
     if package_safe is not _MISSING:
         opts_kwargs["package_safe"] = _as_bool(package_safe, "package_safe")
+    package_group = _first(
+        source,
+        ("package_group", "package_macro_group", "封装分组", "整包宏分组"),
+        _MISSING,
+    )
+    if package_group is not _MISSING:
+        opts_kwargs["package_group"] = _as_bool(package_group, "package_group")
     macro_safe = _first(
         source,
         (
@@ -393,6 +401,7 @@ def load_startup_config(path: str) -> AutoConfig:
     if v23_exact is not _MISSING and _as_bool(v23_exact, "v23_exact"):
         opts_kwargs["macro_safe"] = False
         opts_kwargs["package_safe"] = False
+        opts_kwargs["package_group"] = False
     # Also accept the common UI/CLI names for negated options.
     no_lines = _first(source, ("no_lines",), _MISSING)
     if no_lines is not _MISSING:
@@ -459,6 +468,7 @@ def load_startup_config(path: str) -> AutoConfig:
 
     overwrite_val = _first(source, ("overwrite", "force", "覆盖"), True)
     overwrite = _as_bool(overwrite_val, "overwrite")
+    options.overwrite = overwrite
     auto_val = _first(
         source,
         (

@@ -458,6 +458,7 @@ class WorkConfig:
     aperture_limit: int = 1000
     aperture_widths: Optional[dict] = None
     disable_d01_fill: bool = False
+    reject_nested_contours: bool = False
     verbose: bool = False
     circle_flashes: bool = False
 
@@ -575,6 +576,7 @@ def process_chunk(
                 recover_capsules=cfg.recover_capsules,
                 recover_merged_strokes=cfg.recover_merged_strokes,
                 max_contour_points=cfg.max_contour_points,
+                reject_nested_contours=cfg.reject_nested_contours,
             )
             # D01 pad contours are small, clean shapes; skipping the expensive
             # merged-stroke centreline extraction keeps the common flash/region
@@ -589,6 +591,7 @@ def process_chunk(
                 recover_capsules=cfg.recover_capsules,
                 recover_merged_strokes=False,
                 max_contour_points=cfg.max_contour_points,
+                reject_nested_contours=cfg.reject_nested_contours,
             )
 
             path_points: list[tuple[int, int]] = []
@@ -845,6 +848,19 @@ def process_chunk(
                                             exact = False
                                             break
                                         mask |= bit
+                                    if exact and mask == 15 and axis_rectangle_order_ok(
+                                            ((x0, y0), (x1, y1), (x2, y2), (x3, y3))):
+                                        cx_half = (xmin + xmax) * 0.5
+                                        cy_half = (ymin + ymax) * 0.5
+                                        if (abs(cx_half - round(cx_half))
+                                                > contour_tolerance_units(
+                                                    state, cfg.tolerance_um
+                                                )
+                                                or abs(cy_half - round(cy_half))
+                                                > contour_tolerance_units(
+                                                    state, cfg.tolerance_um
+                                                )):
+                                            exact = False
                                     if exact and mask == 15 and axis_rectangle_order_ok(
                                             ((x0, y0), (x1, y1), (x2, y2), (x3, y3))):
                                         rect = RectangleShape(
@@ -1347,6 +1363,10 @@ class CompressionEngine:
         if not os.path.isfile(source_path):
             raise FileNotFoundError(source_path)
         if os.path.exists(output_path):
+            if not getattr(self.options, "overwrite", True):
+                raise ValueError(
+                    f"输出文件已存在且 overwrite=false: {output_path}"
+                )
             try:
                 if os.path.samefile(source_path, output_path):
                     raise ValueError("输出文件不能与输入文件相同")
@@ -1431,14 +1451,18 @@ class CompressionEngine:
             converted_path = _converted_path(output_path)
             source_abs = os.path.abspath(source_path)
             output_abs = os.path.abspath(output_path)
-            if (os.path.abspath(converted_path) in (source_abs, output_abs)
-                    or os.path.normcase(os.path.abspath(converted_path))
-                    == os.path.normcase(source_abs)):
+            overwrite_allowed = getattr(self.options, "overwrite", True)
+            must_redirect = (
+                os.path.abspath(converted_path) in (source_abs, output_abs)
+                or os.path.normcase(os.path.abspath(converted_path))
+                == os.path.normcase(source_abs)
+                or (not overwrite_allowed and os.path.exists(converted_path))
+            )
+            if must_redirect:
                 root, ext = os.path.splitext(output_path)
                 ext = ext or ".gbr"
-                # Never overwrite the original GDS/OAS input, even if the
-                # user chose an output name whose derived _converted.gbr
-                # matches the source path.
+                # Never overwrite the original GDS/OAS input or an existing
+                # converted intermediate when overwrite=false.
                 converted_path = root + "_source" + ext
                 n = 2
                 protected = {source_abs.casefold(), output_abs.casefold()}
@@ -1517,13 +1541,19 @@ class CompressionEngine:
                             package_mode=(
                                 bool(
                                     getattr(self.options, "package_safe", False)
-                                    or getattr(self.options, "macro_safe", False)
+                                    or getattr(self.options, "package_group", True)
                                 )
                                 and get_profile(self.options.output_format).id
                                 == "custom"
                             ),
                             package_safe=bool(
                                 getattr(self.options, "package_safe", False)
+                            ),
+                            macro_tolerance_um=float(
+                                getattr(self.options, "tolerance_um", 0.5)
+                            ),
+                            macro_safe=bool(
+                                getattr(self.options, "macro_safe", False)
                             ),
                         )
                         break
@@ -1618,6 +1648,7 @@ class CompressionEngine:
             (getattr(opts, "macro_safe", False)
              or getattr(opts, "package_safe", False))
             and (conv_info.get("package_cells")
+                 or package_evidence_present
                  or package_region_protected)
         )
         if macro_safe_active and not package_region_protected:
@@ -1776,21 +1807,24 @@ class CompressionEngine:
                 data, header_scan_limit,
                 header_state.format.decimals if header_state is not None else 6,
             )
-            disable_d01_fill = False
-            try:
-                _ff = data.find(b"%TF.FileFunction", 0, header_scan_limit)
-                if _ff >= 0:
-                    _ff_end = data.find(b"*%", _ff, min(header_scan_limit, _ff + 512))
-                    if _ff_end < 0:
-                        _ff_end = min(header_scan_limit, _ff + 256)
-                    _ff_txt = bytes(data[_ff:_ff_end]).upper()
-                    if any(tok in _ff_txt for tok in (
-                        b",PROFILE", b",LEGEND", b",COMPONENT", b",ASSEMBLY",
-                        b",KEEPOUT", b",OTHER",
-                    )):
-                        disable_d01_fill = True
-            except Exception:
-                disable_d01_fill = False
+            disable_d01_fill = not bool(
+                getattr(opts, "fill_closed_paths", False)
+            )
+            if not disable_d01_fill:
+                try:
+                    _ff = data.find(b"%TF.FileFunction", 0, header_scan_limit)
+                    if _ff >= 0:
+                        _ff_end = data.find(b"*%", _ff, min(header_scan_limit, _ff + 512))
+                        if _ff_end < 0:
+                            _ff_end = min(header_scan_limit, _ff + 256)
+                        _ff_txt = bytes(data[_ff:_ff_end]).upper()
+                        if any(tok in _ff_txt for tok in (
+                            b",PROFILE", b",LEGEND", b",COMPONENT", b",ASSEMBLY",
+                            b",KEEPOUT", b",OTHER",
+                        )):
+                            disable_d01_fill = True
+                except Exception:
+                    pass
             # Gerbv's aperture table is limited to D9999.  Find a contiguous
             # free block for generated apertures.  The block is reused in every
             # chunk via redefinition, which avoids collisions and keeps common
@@ -1889,6 +1923,7 @@ class CompressionEngine:
                 aperture_limit=max(1, min(1000, free_size)),
                 aperture_widths=aperture_widths,
                 disable_d01_fill=disable_d01_fill,
+                reject_nested_contours=(_profile.id == "custom"),
                 verbose=opts.verbose,
             )
             safe_cfg = replace(

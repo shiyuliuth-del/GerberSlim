@@ -45,6 +45,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-merged-strokes", action="store_true",
                    help="不识别合并图形中的多段等宽笔画")
     p.add_argument("--max-contour-points", type=int, default=4_000_000)
+    p.add_argument("--fill-closed-paths", action="store_true",
+                   help="兼容旧行为：把闭合 D01 轮廓推断填充为区域")
     p.add_argument("--gds-layers", default="",
                    help="GDS/OAS 只转换指定层，例如 2 或 1,2,3；默认全部")
     p.add_argument("--format", "--gerber-version", dest="output_format",
@@ -53,8 +55,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="输出 Gerber 版本格式：custom(默认 自定义RS-274X) / x1 / x2 / x3")
     p.add_argument("--package-safe", action="store_true",
                    help="严格封装安全：整包复合宏/整包 G36（默认关闭，优先压缩率）")
+    p.add_argument("--macro-safe", action="store_true",
+                   help="封装图纸禁用逐图形宏（可能降低部分矩形类图纸压缩率）")
+    p.add_argument("--no-package-group", action="store_true",
+                   help="关闭重复封装整包宏分组")
     p.add_argument("--v23-exact", action="store_true",
-                   help="完全使用 V23 逻辑，允许逐图形宏化（压缩率最高，封装计数风险最高）")
+                   help="完全使用 V23 逻辑，允许逐图形宏化且关闭整包宏分组")
     p.add_argument("--compat", action="store_true",
                    help="兼容模式：逐语句跟踪状态，速度较慢但覆盖更多非标准文件")
     p.add_argument("--force", action="store_true", help="覆盖已有输出")
@@ -88,11 +94,13 @@ def main(argv=None) -> int:
         memory_limit_gb=args.memory_gb,
         chunk_size_mb=args.chunk_mb,
         max_contour_points=args.max_contour_points,
+        fill_closed_paths=bool(args.fill_closed_paths),
         gds_layers=args.gds_layers,
         output_format=args.output_format,
         fast_mode=not args.compat,
         package_safe=bool(args.package_safe),
-        macro_safe=not bool(args.v23_exact),
+        package_group=not bool(args.no_package_group or args.v23_exact),
+        macro_safe=bool(args.macro_safe) and not bool(args.v23_exact),
     )
     try:
         options.validate()
@@ -101,7 +109,23 @@ def main(argv=None) -> int:
         return 2
 
     hw = detect_hardware()
-    runlog = RunLog(args.log).open()
+    protected_log = [inp, out]
+    root_out, ext_out = os.path.splitext(out)
+    protected_log.extend([
+        root_out + "_converted.gbr",
+        root_out + "_source" + (ext_out or ".gbr"),
+    ])
+    runlog = RunLog(args.log, protected_paths=protected_log)
+    if args.log:
+        runlog.update_protected([inp, out])
+    runlog.open()
+    if not runlog.available:
+        print(
+            "日志路径不可写或与输入/输出文件冲突: "
+            f"{args.log or '(默认日志路径)'}",
+            file=sys.stderr,
+        )
+        return 2
     runlog.status("启动", f"版本 {__version__} · 输入 {inp}")
     last = [0.0]
 

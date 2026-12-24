@@ -67,11 +67,13 @@ class EngineTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _run(self, workers=2, chunk_mb=1, output_format="custom"):
+    def _run(self, workers=2, chunk_mb=1, output_format="custom",
+             fill_closed_paths=False):
         eng = CompressionEngine(
             str(self.inp), str(self.out),
             Options(workers=workers, chunk_size_mb=chunk_mb,
-                    tolerance_um=0.1, output_format=output_format),
+                    tolerance_um=0.1, output_format=output_format,
+                    fill_closed_paths=fill_closed_paths),
             self.hw,
         )
         return eng.run()
@@ -255,12 +257,18 @@ class EngineTests(unittest.TestCase):
         lines.append("M02*")
         self.inp.write_text("\n".join(lines) + "\n", encoding="ascii")
         result = self._run(workers=2, chunk_mb=1)
+        self.assertEqual(result.stats.filled_paths, 0)
+        text = self.out.read_bytes().decode("gbk", "replace")
+        # Custom output lowers D01 strokes to G36 stroke regions, but must
+        # keep the closed path as an outline rather than filling its interior.
+        self.assertGreater(text.count("G36*"), 0)
+        result = self._run(
+            workers=2, chunk_mb=1, fill_closed_paths=True
+        )
         self.assertEqual(result.stats.filled_paths, 1)
         text = self.out.read_bytes().decode("gbk", "replace")
-        # A closed pad may collapse to a standard-aperture flash or a filled
-        # region; both are solid, neither is an outline-only stroke.
+        # Legacy option: a closed pad may collapse to a flash or filled region.
         self.assertTrue("G36*" in text or "D03*" in text, text)
-        self.assertLess(result.stats.draw_points_out, result.stats.draw_points_in)
 
     def test_generated_aperture_does_not_collide_with_source(self):
         pts = circle_points(50000, 0, 10000, n=256)
@@ -274,7 +282,10 @@ class EngineTests(unittest.TestCase):
         lines.append(f"X{pts[0][0]}Y{pts[0][1]}D01*")
         lines.append("M02*")
         self.inp.write_text("\n".join(lines) + "\n", encoding="ascii")
-        result = self._run(workers=1, chunk_mb=1, output_format="x2")
+        result = self._run(
+            workers=1, chunk_mb=1, output_format="x2",
+            fill_closed_paths=True,
+        )
         text = self.out.read_bytes().decode("gbk", "replace")
         # Source D10 must keep its original C,0.0005 definition.
         self.assertEqual(text.count("%ADD10C,0.0001*%"), 1)

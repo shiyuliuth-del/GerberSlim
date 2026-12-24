@@ -205,9 +205,20 @@ class Options:
     # per-polygon compression path for maximum compression ratio; enabling
     # this keeps each package as one compound macro flash or whole-package G36.
     package_safe: bool = False
-    # Keep V23 compression while suppressing per-shape macroization for
-    # package-bearing drawings.  Standard C flashes and G36/arcs stay enabled.
-    macro_safe: bool = True
+    # Group repeated complete Package_* geometry into one compound macro per
+    # package.  This is a pure compression/safety win over V23.
+    package_group: bool = True
+    overwrite: bool = True
+    # Legacy inferred fill for closed D01 outlines.  Off by default: a
+    # stroked closed outline is hollow in Gerber unless explicitly filled.
+    fill_closed_paths: bool = False
+    # Internal: custom RS-274X supports one contour per G36 region; reject
+    # nested/hole contours instead of silently filling them.
+    reject_nested_contours: bool = False
+    # Optional extra safety: suppress per-shape macroization for package
+    # drawings, keeping standard C flashes/G36.  Disabled by default so
+    # compression never regresses on unique rectangle-heavy packages.
+    macro_safe: bool = False
 
     def validate(self) -> None:
         if not math.isfinite(self.tolerance_um) or self.tolerance_um < 0:

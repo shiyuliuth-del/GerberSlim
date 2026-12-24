@@ -54,6 +54,36 @@ class RunLogV25Tests(unittest.TestCase):
                 ["GerberSlim.log"],
             )
 
+
+    def test_log_path_cannot_truncate_protected_input_or_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "input.gbr"
+            inp.write_text("ORIGINAL-INPUT", encoding="ascii")
+            cfg = d / "GerberSlim.json"
+            cfg.write_text("{\"input\":\"input.gbr\"}", encoding="utf-8")
+            log = RunLog(str(inp), protected_paths=[inp, cfg]).open()
+            self.assertFalse(log.available)
+            self.assertEqual(inp.read_text(encoding="ascii"), "ORIGINAL-INPUT")
+            self.assertEqual(
+                cfg.read_text(encoding="utf-8"),
+                "{\"input\":\"input.gbr\"}",
+            )
+            # Default candidates skip a protected collision and fall back.
+            good = d / "GerberSlim.log"
+            with mock.patch(
+                "gerber_compressor.runlog._candidate_paths",
+                return_value=[str(cfg), str(good)],
+            ):
+                log2 = RunLog(protected_paths=[cfg]).open()
+                self.assertTrue(log2.available)
+                self.assertEqual(log2.path, str(good))
+                log2.close()
+            self.assertEqual(
+                cfg.read_text(encoding="utf-8"),
+                "{\"input\":\"input.gbr\"}",
+            )
+
     def test_default_log_path_honors_env_override(self):
         with tempfile.TemporaryDirectory() as td:
             target = Path(td) / "custom.log"
@@ -88,6 +118,49 @@ class RunLogV25Tests(unittest.TestCase):
 
 
 class StartupJsonV25Tests(unittest.TestCase):
+
+    def test_overwrite_false_preserves_existing_converted_intermediate(self):
+        from gerber_compressor.engine import CompressionEngine
+        from gerber_compressor.hardware import detect_hardware
+        from gerber_compressor.model import Options
+        try:
+            import gdstk
+        except Exception:
+            self.skipTest("gdstk not installed")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "in.gds"
+            out = d / "out.gbr"
+            lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+            cell = gdstk.Cell("TOP")
+            cell.add(gdstk.rectangle((0, 0), (100, 50), layer=1, datatype=0))
+            lib.add(cell)
+            lib.write_gds(str(inp))
+            existing = d / "out_converted.gbr"
+            existing.write_text("KEEP-ME", encoding="ascii")
+            CompressionEngine(
+                str(inp), str(out),
+                Options(
+                    workers=1, chunk_size_mb=1, tolerance_um=0.5,
+                    output_format="custom", gds_layers="1",
+                    overwrite=False,
+                ),
+                detect_hardware(),
+            ).run()
+            self.assertEqual(existing.read_text(encoding="ascii"), "KEEP-ME")
+            self.assertTrue(out.exists())
+            self.assertTrue((d / "out_source.gbr").exists())
+            with self.assertRaises(ValueError):
+                CompressionEngine(
+                    str(inp), str(out),
+                    Options(
+                        workers=1, chunk_size_mb=1, tolerance_um=0.5,
+                        output_format="custom", gds_layers="1",
+                        overwrite=False,
+                    ),
+                    detect_hardware(),
+                ).run()
+
     def test_auto_start_aliases_control_immediate_output(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -194,6 +267,71 @@ class StartupJsonV25Tests(unittest.TestCase):
             self.assertFalse(cfg.options.package_safe)
             self.assertFalse(cfg.options.macro_safe)
 
+
+    def test_nested_region_contours_are_rejected_for_custom_not_filled(self):
+        from gerber_compressor.target_format import (
+            TargetFormatError, rewrite_gerber, validate_target_file,
+        )
+        text = (
+            "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n"
+            "G36*\nG01X0Y0D02*\nX1000000Y0D01*\n"
+            "X1000000Y1000000D01*\nX0Y1000000D01*\nX0Y0D01*\n"
+            "G01X300000Y300000D02*\nX300000Y700000D01*\n"
+            "X700000Y700000D01*\nX700000Y300000D01*\n"
+            "X300000Y300000D01*\nG37*\nM02*\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "hole.gbr"
+            inp.write_text(text, encoding="ascii")
+            with self.assertRaises(TargetFormatError) as ctx:
+                rewrite_gerber(str(inp), str(d / "c.gbr"), "custom")
+            self.assertIn("嵌套", str(ctx.exception))
+            x2 = d / "x2.gbr"
+            rewrite_gerber(str(inp), str(x2), "x2")
+            validate_target_file(str(x2), "x2")
+            out = x2.read_text(encoding="utf-8")
+            self.assertGreaterEqual(out.count("D02*"), 2)
+
+
+    def test_x2_validator_rejects_mismatched_arc_radius(self):
+        from gerber_compressor.validation import (
+            GerberValidationError, validate_gerber_file,
+        )
+        head = (
+            "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.1*%\n"
+            "G75*\nG01*\nD10*\nX0Y0D02*\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            good = d / "good.gbr"
+            good.write_text(
+                head + "G03*\nX100000Y0I50000J0D01*\nM02*\n",
+                encoding="ascii",
+            )
+            validate_gerber_file(str(good), strict_profile="x2")
+            bad = d / "bad.gbr"
+            bad.write_text(
+                head + "G03*\nX200000Y0I50000J0D01*\nM02*\n",
+                encoding="ascii",
+            )
+            with self.assertRaises(GerberValidationError) as ctx:
+                validate_gerber_file(str(bad), strict_profile="x2")
+            self.assertIn("半径", str(ctx.exception))
+
+
+    def test_cli_log_collision_with_input_is_rejected_without_truncation(self):
+        from gerber_compressor.cli import main as cli_main
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "drawing.gbr"
+            _small_gerber(inp)
+            original = inp.read_bytes()
+            rc = cli_main([str(inp), "--output", str(d / "out.gbr"),
+                           "--log", str(inp), "--quiet"])
+            self.assertEqual(rc, 2)
+            self.assertEqual(inp.read_bytes(), original)
+
     def test_full_startup_settings_and_relative_paths(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -230,6 +368,40 @@ class StartupJsonV25Tests(unittest.TestCase):
 
 @unittest.skipIf(QApplication is None, "PyQt5 not installed")
 class GuiRunLogV25Tests(unittest.TestCase):
+
+    def test_auto_start_false_manual_options_keep_hidden_json_fields(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "drawing.gbr"
+            _small_gerber(inp)
+            cfg_path = d / "GerberSlim.json"
+            cfg_path.write_text(json.dumps({
+                "input": inp.name,
+                "output": "out.gbr",
+                "auto_start": False,
+                "max_contour_points": 1234,
+                "verbose": True,
+                "chunk_size_mb": 0.75,
+                "package_group": False,
+            }), encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {"GERBERSLIM_LOG_PATH": str(d / "run.log")},
+                clear=False,
+            ):
+                from gerber_compressor.ui import MainWindow
+                w = MainWindow(startup_config_path=str(cfg_path))
+                try:
+                    opts = w._current_options()
+                    self.assertEqual(opts.max_contour_points, 1234)
+                    self.assertTrue(opts.verbose)
+                    self.assertAlmostEqual(opts.chunk_size_mb, 0.75)
+                    self.assertFalse(opts.package_group)
+                finally:
+                    w._run_log.close()
+                    w.close()
+
     def test_gui_append_log_writes_single_file(self):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as td:

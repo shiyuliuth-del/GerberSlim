@@ -83,9 +83,12 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
                 [(60, 10), (90, 10), (90, 30), (75, 50), (60, 30)],
                 layer=1, datatype=0,
             ))
-            pkg.add(gdstk.ellipse(
-                (30, 60), 10, 10, tolerance=0.01, layer=1, datatype=0
-            ))
+            circle = [
+                (30 + 10 * math.cos(i * 2 * math.pi / 64),
+                 60 + 10 * math.sin(i * 2 * math.pi / 64))
+                for i in range(64)
+            ]
+            pkg.add(gdstk.Polygon(circle, layer=1, datatype=0))
             pkg.add(gdstk.rectangle((80, 45), (110, 70), layer=1, datatype=0))
             top = gdstk.Cell("TopCell")
             for i in range(3):
@@ -633,6 +636,36 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
             self.assertEqual(text.count("G36*"), 3)
             self.assertNotIn("GERBERSLIM", text)
 
+
+    def test_identical_package_geometry_on_multiple_layers_shares_stats_safely(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "multi.gds"
+            out = d / "multi.gbr"
+            lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+            pkg = gdstk.Cell("Package_000001")
+            pkg.add(gdstk.rectangle((0, 0), (120, 80), layer=1, datatype=0))
+            pkg.add(gdstk.rectangle((0, 0), (120, 80), layer=2, datatype=0))
+            top = gdstk.Cell("TopCell")
+            for i in range(3):
+                top.add(gdstk.Reference(pkg, origin=(i * 1000, 0)))
+            lib.add(pkg, top)
+            lib.write_gds(str(inp))
+            for package_safe in (True, False):
+                text = self._run(
+                    inp, out,
+                    workers=2,
+                    gds_layers="1,2",
+                    gds_layer_names=((1, "L1"), (2, "L2")),
+                    package_safe=package_safe,
+                )
+                order, sections = _sections(text)
+                self.assertEqual(order, ["L1", "L2", "玻璃MARK"])
+                self.assertEqual(_flash_count(sections["L1"]), 3)
+                self.assertEqual(_flash_count(sections["L2"]), 3)
+                self.assertEqual(_region_count(sections["L1"]), 0)
+                self.assertEqual(_region_count(sections["L2"]), 0)
+
     def test_multilayer_package_export_one_flash_per_package_per_layer(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -786,6 +819,7 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
                 workers=1, chunk_size_mb=1, tolerance_um=0.5,
                 output_format="custom", gds_layers="1",
                 package_safe=False, macro_safe=False,
+                package_group=False,
             )
             CompressionEngine(str(inp), str(out), opts, detect_hardware()).run()
             validate_custom_rs274x(str(out))
@@ -859,6 +893,63 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
             self.assertEqual(text.count("D03*"), 100)
             self.assertEqual(text.count("G36*"), 0)
             self.assertLess(out.stat().st_size, 10_000)
+
+
+    def test_flattened_without_package_cells_matches_v23_exact_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "flat.gds"
+            lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+            top = gdstk.Cell("TopCell")
+            for i in range(3):
+                ox = i * 1000
+                top.add(gdstk.rectangle(
+                    (ox, 0), (ox + 120, 80), layer=127, datatype=0
+                ))
+                top.add(gdstk.rectangle(
+                    (ox + 10, 10), (ox + 50, 40), layer=1, datatype=0
+                ))
+                top.add(gdstk.rectangle(
+                    (ox + 60, 10), (ox + 100, 40), layer=1, datatype=0
+                ))
+            lib.add(top)
+            lib.write_gds(str(inp))
+            balanced = d / "balanced.gbr"
+            exact = d / "exact.gbr"
+            self._run(inp, balanced, package_safe=False, macro_safe=True)
+            self._run(inp, exact, package_safe=False, macro_safe=False)
+            self.assertEqual(balanced.read_bytes(), exact.read_bytes())
+
+    def test_repeated_package_macro_uses_tolerance_safe_simplification(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "over_tess.gds"
+            out = d / "over_tess.gbr"
+            lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+            pkg = gdstk.Cell("Package_000001")
+            pts = [
+                (500 + 500 * math.cos(i * 2 * math.pi / 300),
+                 500 + 500 * math.sin(i * 2 * math.pi / 300))
+                for i in range(300)
+            ]
+            pkg.add(gdstk.Polygon(pts, layer=1, datatype=0))
+            top = gdstk.Cell("TopCell")
+            for i in range(3):
+                top.add(gdstk.Reference(pkg, origin=(i * 2000, 0)))
+            lib.add(pkg, top)
+            lib.write_gds(str(inp))
+            text = self._run(
+                inp, out, package_safe=True, macro_safe=True
+            )
+            macros = _macros(text)
+            self.assertTrue(macros)
+            segments = [
+                int(line.split(",")[2])
+                for line in text.splitlines()
+                if line.startswith("4,1,")
+            ]
+            self.assertTrue(segments)
+            self.assertLess(min(segments), 300)
 
     def test_converter_warns_when_no_package_cells_exist(self):
         with tempfile.TemporaryDirectory() as td:

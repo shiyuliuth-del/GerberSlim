@@ -226,6 +226,7 @@ class CompressionThread(QThread):
         self.engine: Optional[CompressionEngine] = None
         self._cancel_requested = False
         self._pause_requested = False
+        self.last_results = []
         self._state_lock = threading.RLock()
         self._log_lines: list[str] = []
 
@@ -259,6 +260,7 @@ class CompressionThread(QThread):
                         paused = self._pause_requested
                         cancelled = self._cancel_requested
                 if cancelled:
+                    self.last_results = list(results)
                     self.cancelled.emit()
                     return
                 self.current_inp = jinp
@@ -292,6 +294,7 @@ class CompressionThread(QThread):
             else:
                 self.completed.emit(results)
         except EngineCancelled:
+            self.last_results = list(locals().get("results", []))
             self.cancelled.emit()
         except Exception as exc:
             engine = self.engine
@@ -458,6 +461,7 @@ class MainWindow(QMainWindow):
         self._startup_config_path = startup_config_path
         self._auto_config: Optional[AutoConfig] = None
         self._auto_options: Optional[Options] = None
+        self._auto_options_input = ""
         self._auto_start_pending = False
         self._auto_started = False
         self._auto_mode = False
@@ -482,7 +486,7 @@ class MainWindow(QMainWindow):
         self._layer_loaded = False
         self.settings = QSettings("GerberSlim", "GerberSlim")
         self._run_log = RunLog()
-        self._run_log.open()
+        self._startup_config_loaded_path: Optional[str] = None
 
         self.setWindowTitle(f"{__app_name__} {__version__}")
         self.setMinimumSize(920, 640)
@@ -494,6 +498,7 @@ class MainWindow(QMainWindow):
         self._load_settings()
         self._refresh_hardware_labels()
         self._init_startup_config()
+        self._open_run_log()
         if self._run_log.available:
             self._append_log(f"运行日志：{self._run_log.path}")
         self._run_log.status(
@@ -633,7 +638,8 @@ class MainWindow(QMainWindow):
         self.chk_merged = QCheckBox("合并图形等宽笔画还原")
         self.chk_compat = QCheckBox("兼容模式（慢）")
         self.chk_package_safe = QCheckBox("封装安全模式（严格/低压缩）")
-        self.chk_macro_safe = QCheckBox("封装图纸禁用逐图形宏（推荐）")
+        self.chk_macro_safe = QCheckBox("封装图纸禁用逐图形宏（可选）")
+        self.chk_package_group = QCheckBox("重复封装整包宏分组")
         checks = QGridLayout()
         checks.setHorizontalSpacing(14)
         checks.setVerticalSpacing(6)
@@ -646,12 +652,14 @@ class MainWindow(QMainWindow):
         checks.addWidget(self.chk_compat, 3, 0)
         checks.addWidget(self.chk_package_safe, 3, 1)
         checks.addWidget(self.chk_macro_safe, 4, 0)
+        checks.addWidget(self.chk_package_group, 4, 1)
         sl.addLayout(checks)
         for cb in (self.chk_lines, self.chk_arcs, self.chk_circles, self.chk_flashes,
                    self.chk_strokes, self.chk_merged, self.chk_compat,
                    self.chk_package_safe):
             cb.setChecked(False)
-        self.chk_macro_safe.setChecked(True)
+        self.chk_macro_safe.setChecked(False)
+        self.chk_package_group.setChecked(True)
         for cb in (self.chk_lines, self.chk_arcs, self.chk_circles, self.chk_flashes,
                    self.chk_strokes, self.chk_merged):
             cb.setChecked(True)
@@ -675,10 +683,14 @@ class MainWindow(QMainWindow):
             "默认关闭：保留 V23 的高压缩路径。\n"
             "开启后每个封装只输出一个复合宏 Flash 或整包 G36，严格保证封装计数，但压缩率较低。"
         )
+        self.chk_package_group.setToolTip(
+            "默认开启：完整几何复用 ≥3 次且更省字节的 Package_* 封装生成整包复合宏，\n"
+            "每包只输出一条 D03；关闭后完全沿用 V23 逐图形逻辑。"
+        )
         self.chk_macro_safe.setToolTip(
-            "默认开启：在包含 Package_* / 127/128 / G_COMMON 的图纸中禁用逐图形宏化，\n"
-            "保留标准 C 闪光与 G36/圆弧压缩，避免逐多边形宏 Flash 放大封装计数；\n"
-            "取消勾选可完全回到 V23 逐图形宏逻辑。"
+            "默认关闭：保持 V23 逐图形压缩率（重复封装仍会整包宏分组）。\n"
+            "开启后在含 Package_* 的图纸中禁用逐图形宏化，保留 C 闪光/G36，\n"
+            "可降低封装计数风险，但矩形类图纸可能变大。"
         )
 
 
@@ -934,7 +946,11 @@ class MainWindow(QMainWindow):
         )
 
     def _refresh_hardware_labels(self) -> None:
-        self._apply_hardware_defaults()
+        hw = self.hw
+        self.hw_detail.setText(
+            f"自动：{hw.workers} 进程 · 内存 {hw.memory_budget_gb:.1f} GB · "
+            f"分块 {hw.chunk_size_mb} MB"
+        )
 
     @staticmethod
     def _set_combo(combo: QComboBox, value) -> None:
@@ -1001,6 +1017,7 @@ class MainWindow(QMainWindow):
                 path = None
         if not path:
             return
+        self._startup_config_loaded_path = path
         try:
             cfg = load_startup_config(path)
         except Exception as exc:
@@ -1015,7 +1032,33 @@ class MainWindow(QMainWindow):
         self._auto_config = cfg
         self._auto_start_pending = bool(cfg.auto_start)
         self._append_log(f"加载启动配置：{cfg.config_path}")
+        self._auto_options_input = cfg.input_path
         self._apply_auto_config_to_ui(cfg)
+
+    def _open_run_log(self) -> None:
+        protected = [
+            self._startup_config_path,
+            self._startup_config_loaded_path,
+            self.input_edit.text().strip(),
+            self.output_edit.text().strip(),
+        ]
+        cfg = self._auto_config
+        if cfg is not None:
+            protected.extend([
+                cfg.config_path, cfg.input_path, cfg.output_path,
+                cfg.output_dir,
+            ])
+        for raw in list(protected):
+            if not raw:
+                continue
+            path = os.path.abspath(str(raw))
+            root, ext = os.path.splitext(path)
+            protected.extend([
+                root + "_converted.gbr",
+                root + "_compressed" + (ext or ".gbr"),
+            ])
+        self._run_log.update_protected(protected)
+        self._run_log.open()
 
     @staticmethod
     def _set_combo_arbitrary(combo, value, label) -> None:
@@ -1050,7 +1093,11 @@ class MainWindow(QMainWindow):
         self.chk_merged.setChecked(bool(opts.recover_merged_strokes))
         self.chk_compat.setChecked(not bool(opts.fast_mode))
         self.chk_package_safe.setChecked(bool(getattr(opts, "package_safe", False)))
-        self.chk_macro_safe.setChecked(bool(getattr(opts, "macro_safe", True)))
+        self.chk_macro_safe.setChecked(bool(getattr(opts, "macro_safe", False)))
+        self.chk_package_group.setChecked(
+            bool(getattr(opts, "package_group", True))
+        )
+        self._profile_disabled_saved.clear()
         self._update_format_capabilities()
         self._set_combo_arbitrary(
             self.workers_combo, int(opts.workers),
@@ -1366,7 +1413,10 @@ class MainWindow(QMainWindow):
             self.settings.value("package_safe", False, type=bool)
         )
         self.chk_macro_safe.setChecked(
-            self.settings.value("macro_safe", True, type=bool)
+            self.settings.value("macro_safe", False, type=bool)
+        )
+        self.chk_package_group.setChecked(
+            self.settings.value("package_group", True, type=bool)
         )
         fmt = self.settings.value("output_format", DEFAULT_PROFILE_ID, type=str)
         if fmt not in PROFILES:
@@ -1388,6 +1438,9 @@ class MainWindow(QMainWindow):
         self.settings.setValue("compat", self.chk_compat.isChecked())
         self.settings.setValue("package_safe", self.chk_package_safe.isChecked())
         self.settings.setValue("macro_safe", self.chk_macro_safe.isChecked())
+        self.settings.setValue(
+            "package_group", self.chk_package_group.isChecked()
+        )
         self.settings.setValue("output_format", self._format_profile_id())
         self.settings.setValue("workers", self.workers_combo.currentData())
         self.settings.setValue("memory", self.mem_combo.currentData())
@@ -1785,7 +1838,11 @@ class MainWindow(QMainWindow):
     def _current_options(self) -> Options:
         def opt(name: str, checked: bool) -> bool:
             return bool(checked and not self._format_option_disabled(name))
-        return Options(
+        try:
+            chunk_value = float(self.chunk_combo.currentData())
+        except (TypeError, ValueError):
+            chunk_value = 0.0
+        values = dict(
             tolerance_um=self.tol_spin.value(),
             simplify_lines=opt("simplify_lines", self.chk_lines.isChecked()),
             fit_arcs=opt("fit_arcs", self.chk_arcs.isChecked()),
@@ -1797,12 +1854,21 @@ class MainWindow(QMainWindow):
             ),
             workers=int(self.workers_combo.currentData()),
             memory_limit_gb=float(self.mem_combo.currentData()),
-            chunk_size_mb=int(self.chunk_combo.currentData()),
+            chunk_size_mb=chunk_value,
             output_format=self._format_profile_id(),
             fast_mode=not self.chk_compat.isChecked(),
             package_safe=self.chk_package_safe.isChecked(),
             macro_safe=self.chk_macro_safe.isChecked(),
+            package_group=self.chk_package_group.isChecked(),
         )
+        current_input = os.path.abspath(self.input_edit.text().strip()) if self.input_edit.text().strip() else ""
+        base = self._auto_options
+        if (base is not None and self._auto_options_input
+                and current_input == os.path.abspath(self._auto_options_input)):
+            # Preserve configured fields that have no visible widget
+            # (max_contour_points, verbose, package_group, overwrite, ...).
+            return replace(base, **values)
+        return Options(**values)
 
     # ------------------------------------------------------------------
     # Actions
@@ -1827,7 +1893,7 @@ class MainWindow(QMainWindow):
             if not inp or not os.path.isfile(inp):
                 QMessageBox.warning(self, "缺少输入", "请选择一个存在的输入文件。")
                 return
-            options = self._current_options()
+            options = replace(self._current_options(), overwrite=True)
             try:
                 options.validate()
             except ValueError as exc:
@@ -1992,6 +2058,7 @@ class MainWindow(QMainWindow):
             self.chk_lines, self.chk_arcs, self.chk_circles, self.chk_flashes,
             self.chk_strokes, self.chk_merged, self.chk_compat,
             self.chk_package_safe, self.chk_macro_safe,
+            self.chk_package_group,
         ):
             w.setEnabled(not busy)
         if not busy:
@@ -2286,12 +2353,26 @@ class MainWindow(QMainWindow):
         self._elapsed_timer.stop()
         self.progress.setRange(0, 1000)
         self.progress.setValue(0)
-        self.last_output = ""
-        self.open_btn.setEnabled(False)
+        completed = list(getattr(self.thread, "last_results", []) or [])
+        if completed:
+            finished_paths = []
+            for _layer, result in completed:
+                path = getattr(result, "output_path", "")
+                if path:
+                    finished_paths.append(path)
+            self.last_output = finished_paths[-1] if finished_paths else ""
+            self.open_btn.setEnabled(bool(self.last_output))
+            self._append_log(
+                f"已取消：此前已完成的 {len(completed)} 个输出已保留："
+                + "、".join(finished_paths)
+            )
+        else:
+            self.last_output = ""
+            self.open_btn.setEnabled(False)
+            self._append_log("已取消：后台计算已终止，最终压缩输出未写入。")
         self._set_busy(False)
         self.engine_label.setText("已取消")
         self.engine_label.setToolTip("")
-        self._append_log("已取消：后台计算已终止，最终压缩输出未写入。")
         self._run_log.status("已取消")
 
     def _on_thread_finished(self) -> None:

@@ -834,17 +834,17 @@ def _scan_definitions(
     def _aperture_sig(info: ApertureInfo):
         kind = info.kind
         if kind == "C":
-            return ("C", round(float(info.params[0]), 9))
+            return ("C", _fmt_ad_custom(float(info.params[0])))
         if kind in ("R", "O"):
-            return (kind, round(float(info.params[0]), 9),
-                    round(float(info.params[1]), 9))
+            return (kind, round(float(info.params[0]), 6),
+                    round(float(info.params[1]), 6))
         if kind == "P":
-            return ("P", round(float(info.params[0]), 9),
+            return ("P", round(float(info.params[0]), 6),
                     int(round(float(info.params[1]))),
-                    round(float(info.params[2]), 9))
+                    round(float(info.params[2]), 6))
         if kind == "macro":
             prims = tuple(
-                tuple((round(float(x), 9), round(float(y), 9)) for x, y in poly)
+                tuple((round(float(x), 6), round(float(y), 6)) for x, y in poly)
                 for poly in info.macro_primitives
             )
             return ("macro", prims)
@@ -3536,7 +3536,11 @@ class _Rewriter:
         Active macroization signatures, non-canonical syntax, bad radii or
         edge cases return None and use the full path.
         """
-        if not self._arc_sig_disabled:
+        fast_raw = bool(
+            self._macro_safe or self._package_protect_all
+            or self._package_region_depth
+        )
+        if not fast_raw and not self._arc_sig_disabled:
             return None
         idx = block.rfind(b"G37*")
         if idx < 0:
@@ -3545,11 +3549,13 @@ class _Rewriter:
         if tail not in (b"", b"\r\n"):
             return None
         out_bytes = b"G36*" + block[:idx + 4] + b"\r\n"
-        parsed = _parse_canonical_region_block(out_bytes, need_sig=True)
+        parsed = _parse_canonical_region_block(
+            out_bytes, need_sig=not fast_raw
+        )
         if parsed is None:
             return None
         start_x, start_y, final_mode, sig, _has_arc = parsed
-        if sig is None or sig not in self._arc_sig_disabled:
+        if not fast_raw and (sig is None or sig not in self._arc_sig_disabled):
             return None
         ce = self.custom_emitter
         if not ce.layer_header_written:

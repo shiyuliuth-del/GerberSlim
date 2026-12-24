@@ -332,6 +332,27 @@ class StartupJsonV25Tests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertEqual(inp.read_bytes(), original)
 
+
+    def test_c_apertures_equal_after_six_decimals_are_deduplicated(self):
+        from gerber_compressor.target_format import (
+            rewrite_gerber, validate_custom_rs274x,
+        )
+        text = (
+            "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n"
+            "%ADD10C,0.1000001*%\n%ADD11C,0.1000002*%\n"
+            "D10*\nX0Y0D03*\nD11*\nX100000Y0D03*\nM02*\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inp = d / "c.gbr"
+            out = d / "out.gbr"
+            inp.write_text(text, encoding="ascii")
+            rewrite_gerber(str(inp), str(out), "custom")
+            validate_custom_rs274x(str(out))
+            result = out.read_bytes().decode("gbk")
+            self.assertEqual(result.count("C,.100000*%"), 1)
+            self.assertEqual(result.count("D03*"), 2)
+
     def test_full_startup_settings_and_relative_paths(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

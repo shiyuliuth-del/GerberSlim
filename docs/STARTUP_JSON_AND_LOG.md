@@ -262,7 +262,7 @@ GerberSlim V25 run log
 started=2026-12-22 12:00:00
 log=/path/to/GerberSlim.log
 ========================================================================
-2026-12-22 12:00:00 [STATUS] STATUS 启动 · 版本 V28 · 配置文件 /path/GerberSlim.json
+2026-12-22 12:00:00 [STATUS] STATUS 启动 · 版本 V29 · 配置文件 /path/GerberSlim.json
 2026-12-22 12:00:00 [INFO] 运行日志：/path/GerberSlim.log
 2026-12-22 12:00:01 [INFO] 加载启动配置：/path/GerberSlim.json
 ...

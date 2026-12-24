@@ -665,6 +665,10 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
                 self.assertEqual(_flash_count(sections["L2"]), 3)
                 self.assertEqual(_region_count(sections["L1"]), 0)
                 self.assertEqual(_region_count(sections["L2"]), 0)
+                d1 = {l for l in sections["L1"] if l.startswith("G54D")}
+                d2 = {l for l in sections["L2"] if l.startswith("G54D")}
+                self.assertTrue(d1 and d2)
+                self.assertTrue(d1.isdisjoint(d2), (d1, d2))
 
     def test_multilayer_package_export_one_flash_per_package_per_layer(self):
         with tempfile.TemporaryDirectory() as td:
@@ -920,17 +924,39 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
             self._run(inp, exact, package_safe=False, macro_safe=False)
             self.assertEqual(balanced.read_bytes(), exact.read_bytes())
 
-    def test_repeated_package_macro_uses_tolerance_safe_simplification(self):
+    def test_package_macro_collinear_simplification_preserves_area(self):
+        from gerber_compressor.converter import _simplify_macro_polygon
+
+        def area2(points):
+            return abs(sum(
+                x1 * y2 - x2 * y1
+                for (x1, y1), (x2, y2) in zip(
+                    points, list(points[1:]) + [points[0]]
+                )
+            ))
+
+        thin = [
+            (0, 0), (1000, 0), (1000, 20),
+            (20, 20), (20, 1000), (0, 1000),
+        ]
+        self.assertEqual(_simplify_macro_polygon(thin, 25), tuple(thin))
+        self.assertEqual(area2(thin), 79200)
+        notch = [
+            (0, 0), (1000, 0), (1000, 4),
+            (4, 4), (4, 1000), (0, 1000),
+        ]
+        self.assertEqual(_simplify_macro_polygon(notch, 25), tuple(notch))
+        self.assertEqual(area2(notch), 15968)
+
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            inp = d / "over_tess.gds"
-            out = d / "over_tess.gbr"
+            inp = d / "collinear.gds"
+            out = d / "collinear.gbr"
             lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
             pkg = gdstk.Cell("Package_000001")
             pts = [
-                (500 + 500 * math.cos(i * 2 * math.pi / 300),
-                 500 + 500 * math.sin(i * 2 * math.pi / 300))
-                for i in range(300)
+                (0, 0), (500, 0), (1000, 0), (1000, 500),
+                (1000, 1000), (500, 1000), (0, 1000), (0, 500),
             ]
             pkg.add(gdstk.Polygon(pts, layer=1, datatype=0))
             top = gdstk.Cell("TopCell")
@@ -941,15 +967,13 @@ class PackageCompoundMacroV24Tests(unittest.TestCase):
             text = self._run(
                 inp, out, package_safe=True, macro_safe=True
             )
-            macros = _macros(text)
-            self.assertTrue(macros)
             segments = [
                 int(line.split(",")[2])
                 for line in text.splitlines()
                 if line.startswith("4,1,")
             ]
             self.assertTrue(segments)
-            self.assertLess(min(segments), 300)
+            self.assertEqual(min(segments), 4)
 
     def test_converter_warns_when_no_package_cells_exist(self):
         with tempfile.TemporaryDirectory() as td:

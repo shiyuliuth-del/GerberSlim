@@ -496,41 +496,40 @@ def _format_package_macro_coord(value: int) -> str:
     return text
 
 
-def _simplify_macro_polygon(pts, tol_units: float):
-    """Return an RDP-simplified simple contour, or the original if unsafe."""
-    if tol_units <= 0.0 or len(pts) <= 3:
+def _simplify_macro_polygon(pts, tol_units: float = 0.0):
+    """Remove only exactly collinear intermediate vertices from a contour.
+
+    Tolerance-based RDP is deliberately NOT used here: dropping vertices of a
+    thin arm/notch can change copper area far beyond the user's expectation
+    even when every removed vertex is within tolerance of the shortcut chord.
+    Collinear removal is geometrically exact and preserves area/topology.
+    """
+    points = list(pts)
+    if len(points) <= 3:
         return pts
-    try:
-        from .geometry import rdp_closed
-        simplified = rdp_closed(list(pts), float(tol_units))
-    except Exception:
-        return pts
-    if len(simplified) < 3:
-        return pts
-    candidate = tuple(simplified)
-    if len(set(candidate)) != len(candidate):
-        return pts
-    area2 = 0
-    for (x1, y1), (x2, y2) in zip(candidate, candidate[1:] + candidate[:1]):
-        area2 += x1 * y2 - x2 * y1
-    if area2 == 0:
-        return pts
-    try:
-        from .target_format import _polygon_is_simple
-        if not _polygon_is_simple(candidate):
+    changed = True
+    while changed and len(points) > 3:
+        changed = False
+        kept = []
+        n = len(points)
+        for i, cur in enumerate(points):
+            prev = points[i - 1]
+            nxt = points[(i + 1) % n]
+            ax, ay = cur[0] - prev[0], cur[1] - prev[1]
+            bx, by = nxt[0] - cur[0], nxt[1] - cur[1]
+            cross = ax * by - ay * bx
+            if cross == 0 and ax * bx + ay * by >= 0:
+                changed = True
+                continue
+            kept.append(cur)
+        if len(kept) < 3:
             return pts
-    except Exception:
-        pass
-    return candidate
+        points = kept
+    return tuple(points)
 
 
 def _estimate_package_v23_bytes(polygons) -> int:
-    """Rough lower-bound size of the V23/G36 or C-flash package path.
-
-    A dense polygon is likely to become a compact C flash after Stage 4;
-    small rectilinear polygons stay as G36 regions.  The estimate is used
-    only to reject clearly unprofitable compound macros in balanced mode.
-    """
+    """Rough lower-bound size of the V23/G36 or C-flash package path."""
     total = 0
     for pts in polygons:
         n = len(pts)
@@ -543,8 +542,9 @@ def _estimate_package_v23_bytes(polygons) -> int:
 
 def _render_package_macro_lines(dcode: int, polygons, tolerance_um: float = 0.0):
     lines = [f"%AMMACRO{dcode}*"]
-    # FS55 unit = 0.01 um; use half of the user tolerance for macro RDP.
-    tol_units = max(0.0, float(tolerance_um)) * 0.5 * 100.0
+    # Only exact collinear vertices are removed; tolerance_um is retained for
+    # call-site compatibility with the earlier RDP prototype.
+    tol_units = 0.0
     try:
         from .target_format import _polygon_is_simple
     except Exception:  # pragma: no cover - target_format is optional here
@@ -601,7 +601,8 @@ class _PackageMacroRegistry:
     def get(self, digest):
         return self.by_digest.get(digest)
 
-    def register(self, digest, polygons, tolerance_um: float = 0.0):
+    def register(self, digest, polygons, tolerance_um: float = 0.0,
+                 primitive_lines=None):
         """Return ``(dcode, lines, add_line)``; new definitions carry lines.
 
         Returns ``None`` when the D-code budget is exhausted or the package
@@ -617,9 +618,12 @@ class _PackageMacroRegistry:
             return None
         dcode = self.next_dcode
         try:
-            lines = _render_package_macro_lines(
-                dcode, polygons, tolerance_um
-            )
+            if primitive_lines is not None:
+                lines = [f"%AMMACRO{dcode}*"] + list(primitive_lines) + ["%"]
+            else:
+                lines = _render_package_macro_lines(
+                    dcode, polygons, tolerance_um
+                )
         except ConversionError:
             return None
         self.next_dcode += 1
@@ -1159,6 +1163,7 @@ def convert_to_gerber(
     package_macro_digests: set[bytes] = set()
     package_digest_cache: dict[tuple, bytes] = {}
     package_geometry_stats: dict[bytes, tuple[int, int]] = {}
+    package_primitive_lines: dict[bytes, list[str]] = {}
     saw_package_border = False
     saw_unwrapped_geometry = False
     saw_flattened_common = False
@@ -1373,7 +1378,8 @@ def convert_to_gerber(
         if (package_registry is not None and digest is not None
                 and digest in package_macro_digests):
             registered = package_registry.register(
-                digest, polygons, macro_tolerance_um
+                digest, polygons, macro_tolerance_um,
+                primitive_lines=package_primitive_lines.get(digest),
             )
         if registered is not None:
             dcode, macro_lines, add_line = registered
@@ -1642,6 +1648,7 @@ def convert_to_gerber(
                         macro_ok[digest] = False
                     else:
                         macro_ok[digest] = True
+                        package_primitive_lines[digest] = lines[1:-1]
                         macro_bytes[digest] = sum(
                             len(line) + 2 for line in lines
                         )
@@ -1670,6 +1677,9 @@ def convert_to_gerber(
             eligible.sort(reverse=True)
             selected = {digest for _count, digest in eligible[:remaining]}
             package_macro_digests = registered | selected
+            for _digest in list(package_primitive_lines):
+                if _digest not in package_macro_digests:
+                    del package_primitive_lines[_digest]
             log(
                 f"封装复用预扫描：{scanned:,} 个实例 · "
                 f"{len(counts):,} 种封装几何 · "

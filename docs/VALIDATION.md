@@ -153,6 +153,14 @@ Flash 按光圈连续分组、写前 `%LM/%LR/%LS` 强制恢复、GDS 2D `x_offs
   边界渲染差异，几何边界实测偏差 0.216 µm）；`tolerance=0` 输出 0 像素差。
 - **自动化测试**：新增 `tests/test_v16.py` 20 个回归，共 **163** 个测试全部通过。
 
+## V30 补充验证（无窗口模式 + 图层定义元数据）
+
+- **零 Qt 无窗口**：子进程验证 `--headless --config` 完成后 `PyQt5` 未进入 `sys.modules`；输出文件生成，stdout/`log_file` 含 `[PROGRESS]`、`[STATUS] STATUS 完成 |`、`[OUTPUT]`；`status_file`/`result_file` JSON 字段与原子替换无 `.tmp` 残留。
+- **触发条件**：`--no-window`、`--headless`、`--config`、配置 `headless/no_window`、`PLP_WF_HEADLESS=1`、`GERBERSLIM_HEADLESS=1`、`PLP_WF_STARTUP_CONFIG`、`gerberslim` CLI 入口均验证。
+- **失败协议**：缺少 `input` 配置返回 2，仍写入 `state=failed` 状态、`ok=false` 结果与失败日志。
+- **元数据**：解析 `layer_definition`/`layer_roles_summary`（含 5 个角色/补偿字段）；未显式 `layers` 时 GUI 层表显示层名与补偿提示、多层 GDS 输出 `%LN` 使用元数据层名；显式 `layers` 仍优先。
+- **测试**：新增 `tests/test_v30.py` 11 个用例，全量测试见发布说明。
+
 ## V29 补充验证（Opus 5.6 审计修复）
 
 - **RDP 安全回退**：容差 RDP 在 L-pad（1000×20 细臂）和 notch（4 单位窄缺口）上会把面积削半；V29 改为严格共线顶点删除，新增面积不变/共线简化回归。

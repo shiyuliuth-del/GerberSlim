@@ -50,6 +50,7 @@ from .diagnostics import format_error_report
 from .engine import CompressionEngine, EngineCancelled
 from .hardware import HardwareProfile, detect_hardware
 from .inputs import is_gds_input
+from .jobplan import JobPlanError, build_auto_gds_jobs
 from .layer_spec import LayerSpecError, normalize_layer_name, normalize_layer_specs
 from .model import CompressionResult, Options, Stats, format_duration
 from .profiles import DEFAULT_PROFILE_ID, PROFILE_ORDER, PROFILES, get_profile
@@ -1032,6 +1033,9 @@ class MainWindow(QMainWindow):
         self._auto_config = cfg
         self._auto_start_pending = bool(cfg.auto_start)
         self._append_log(f"加载启动配置：{cfg.config_path}")
+        meta_summary = cfg.metadata_summary_text()
+        if meta_summary:
+            self._append_log(meta_summary)
         self._auto_options_input = cfg.input_path
         self._apply_auto_config_to_ui(cfg)
 
@@ -1046,7 +1050,8 @@ class MainWindow(QMainWindow):
         if cfg is not None:
             protected.extend([
                 cfg.config_path, cfg.input_path, cfg.output_path,
-                cfg.output_dir,
+                cfg.output_dir, cfg.log_file, cfg.status_file,
+                cfg.result_file,
             ])
         for raw in list(protected):
             if not raw:
@@ -1190,6 +1195,7 @@ class MainWindow(QMainWindow):
         if self.gds_table.rowCount() == 0:
             return
         wanted = None if cfg.layers is None else set(cfg.layers)
+        rows: list[tuple[int, object]] = []
         for row in range(self.gds_table.rowCount()):
             layer_item = self.gds_table.item(row, 1)
             if layer_item is None:
@@ -1204,6 +1210,7 @@ class MainWindow(QMainWindow):
                     Qt.Checked if wanted is None or layer in wanted else Qt.Unchecked
                 )
             edit = self.gds_table.cellWidget(row, 3)
+            rows.append((layer, edit))
             if edit is not None and layer in cfg.layer_outputs:
                 raw = cfg.layer_outputs[layer]
                 # Cell shows only the name (no .gbr suffix); absolute/custom
@@ -1211,6 +1218,38 @@ class MainWindow(QMainWindow):
                 display = _display_layer_name(raw)
                 if display:
                     edit.setText(display)
+        # Optional Layer Definition metadata: when `layers` was not given
+        # explicitly, show the assigned layer names and role/compensation info
+        # in the layer table without overriding explicit layer_outputs.
+        meta_names = (
+            cfg.default_layer_names([layer for layer, _ in rows])
+            if cfg.layers is None else {}
+        )
+        used: set[str] = set()
+        for layer, edit in rows:
+            if layer in cfg.layer_outputs:
+                raw = cfg.layer_outputs[layer]
+                display = _display_layer_name(raw)
+                if display:
+                    used.add(display.casefold())
+        for layer, edit in rows:
+            if edit is None:
+                continue
+            tip = cfg.layer_tooltip(layer)
+            if tip:
+                base_tip = (
+                    "该层的目标 Gerber 名称（不含 .gbr，输出时自动补后缀）；"
+                    "多层Gerber 勾选时作为合并图纸中的图层名，取消勾选时作为单独输出文件名"
+                )
+                edit.setToolTip(base_tip + "\n" + tip)
+            if cfg.layers is None and layer not in cfg.layer_outputs:
+                candidate = meta_names.get(layer)
+                if candidate and candidate.casefold() not in used:
+                    edit.setText(candidate)
+                    used.add(candidate.casefold())
+        meta_summary = cfg.metadata_summary_text()
+        if meta_summary and hasattr(self, "gds_status"):
+            self.gds_status.setToolTip(meta_summary)
         self._sync_auto_gds_output_display(cfg)
         self._auto_layers_ready = True
 
@@ -1243,161 +1282,11 @@ class MainWindow(QMainWindow):
                 available.append(int(layer_item.text()))
             except ValueError:
                 continue
-        if cfg.layers is None:
-            layers = available
-        else:
-            missing = [x for x in cfg.layers if x not in set(available)]
-            if missing:
-                self._auto_log_error(
-                    "配置的图层在图纸中不存在：" + ",".join(str(x) for x in missing)
-                )
-                return None
-            layers = list(cfg.layers)
-        if not layers:
-            self._auto_log_error("未选择任何 GDS/OAS 图层")
+        try:
+            return build_auto_gds_jobs(cfg, options, inp, available)
+        except JobPlanError as exc:
+            self._auto_log_error(str(exc))
             return None
-        base_input_dir = os.path.dirname(os.path.abspath(inp))
-        stem = Path(inp).stem
-        reserved: dict[str, str] = {
-            os.path.abspath(inp).casefold(): "输入文件"
-        }
-
-        def resolve_raw(raw: str) -> str:
-            expanded = os.path.expanduser(os.path.expandvars(str(raw)))
-            if os.path.isabs(expanded):
-                return os.path.normpath(expanded)
-            if cfg.output_dir is not None:
-                return os.path.normpath(os.path.join(cfg.output_dir, expanded))
-            if os.path.dirname(expanded):
-                return os.path.normpath(os.path.join(cfg.base_dir, expanded))
-            return os.path.normpath(os.path.join(base_input_dir, expanded))
-
-        def ensure_gbr(target: str) -> str:
-            if not os.path.splitext(target)[1]:
-                target += ".gbr"
-            return target
-
-        if cfg.multi_layer:
-            mapping_raw: list[tuple[int, str]] = []
-            for layer in layers:
-                raw = cfg.layer_outputs.get(layer)
-                if raw:
-                    name = _display_layer_name(str(raw))
-                    if not name:
-                        self._auto_log_error(
-                            f"第 {layer} 层配置的目标名称为空：{raw!r}"
-                        )
-                        return None
-                else:
-                    name = f"{stem}_L{layer}"
-                mapping_raw.append((layer, name))
-            try:
-                mapping = normalize_layer_specs(mapping_raw)
-            except LayerSpecError as exc:
-                self._auto_log_error(str(exc))
-                return None
-            if (len(mapping) > 1
-                    and get_profile(options.output_format).id != "custom"):
-                self._auto_log_error("多层 Gerber 仅支持自定义RS-274X 输出格式")
-                return None
-            if cfg.output_path:
-                target = os.path.normpath(cfg.output_path)
-            elif len(mapping) == 1:
-                layer = mapping[0][0]
-                raw = cfg.layer_outputs.get(layer)
-                if raw:
-                    target = resolve_raw(raw)
-                else:
-                    target = os.path.normpath(os.path.join(
-                        cfg.output_dir or base_input_dir,
-                        mapping[0][1] + ".gbr",
-                    ))
-            else:
-                target = os.path.normpath(os.path.join(
-                    cfg.output_dir or base_input_dir,
-                    f"{stem}_compressed.gbr",
-                ))
-            target = ensure_gbr(target)
-            target_abs = os.path.abspath(target)
-            key = target_abs.casefold()
-            if key in reserved:
-                self._auto_log_error(
-                    f"多层 Gerber 输出路径与{reserved[key]}冲突：{target_abs}"
-                )
-                return None
-            converted = os.path.abspath(_predicted_converted_path(target_abs)).casefold()
-            if converted in reserved:
-                self._auto_log_error(
-                    f"多层 Gerber 转换中间文件与{reserved[converted]}冲突：{converted}"
-                )
-                return None
-            if os.path.exists(target_abs) and not cfg.overwrite:
-                self._auto_log_error(
-                    "输出文件已存在且 overwrite=false：" + target_abs
-                )
-                return None
-            return [(
-                inp, target_abs,
-                replace(
-                    options,
-                    gds_layers=",".join(str(x) for x in layers),
-                    gds_layer_names=mapping,
-                ),
-                None,
-            )]
-
-        jobs = []
-        existing = []
-        for layer in layers:
-            raw = cfg.layer_outputs.get(layer)
-            if raw:
-                target = resolve_raw(raw)
-            elif cfg.output_path:
-                if len(layers) == 1:
-                    target = os.path.normpath(cfg.output_path)
-                else:
-                    root, ext = os.path.splitext(cfg.output_path)
-                    target = os.path.normpath(
-                        f"{root}_L{layer}{ext or '.gbr'}"
-                    )
-            else:
-                name = f"{stem}_L{layer}.gbr"
-                target = os.path.normpath(
-                    os.path.join(cfg.output_dir or base_input_dir, name)
-                )
-            target = ensure_gbr(target)
-            key = target.casefold()
-            if key in reserved:
-                self._auto_log_error(
-                    f"第 {layer} 层输出路径冲突：{target}"
-                )
-                return None
-            converted = os.path.abspath(_predicted_converted_path(target)).casefold()
-            if converted in reserved:
-                self._auto_log_error(
-                    f"第 {layer} 层转换中间文件路径冲突：{converted}"
-                )
-                return None
-            reserved[key] = f"层 {layer} 输出"
-            if converted != key:
-                reserved[converted] = f"层 {layer} 转换文件"
-            if os.path.exists(target):
-                existing.append(target)
-            jobs.append((
-                inp, target,
-                replace(options, gds_layers=str(layer)), layer,
-            ))
-        if existing and not cfg.overwrite:
-            self._auto_log_error(
-                "输出文件已存在且 overwrite=false：" + existing[0]
-            )
-            return None
-        if len(jobs) > 1:
-            jobs = [
-                (a, b, replace(c, keep_gds_library=True), d)
-                for a, b, c, d in jobs
-            ]
-        return jobs
 
     def _load_settings(self) -> None:
         tol = self.settings.value("tolerance_v2", 0.5, type=float)

@@ -4,7 +4,7 @@
 **与可执行文件同目录的启动 JSON** 如何控制软件启动设置、是否立即开始输出计算，
 以及软件如何把运行状态与日志写入**唯一一个** `GerberSlim.log`。
 
-> 版本：V25 及以后。  
+> 版本：V30 及以后（V25+ 启动 JSON 与单文件日志协议向后兼容）。
 > 相关实现：`gerber_compressor/autoconfig.py`、`gerber_compressor/runlog.py`、`gerber_compressor/ui.py`。
 
 ---
@@ -64,6 +64,11 @@ JSON 内的 `input`、`output`、`output_dir`、`layer_outputs` 相对路径都�
 | `overwrite` / `force` / `覆盖` | 否 | 布尔 | 是否允许覆盖已有输出，默认 `true` |
 | `auto_start` 系列（见 §3） | 否 | 布尔 | 启动后是否立即开始输出计算，默认 `true` |
 | `multi_layer` / `多层Gerber` | 否 | 布尔 | 选中的 GDS/OAS 层是否合并为一个 Gerber，默认 `true` |
+| `headless` / `no_window` | 否 | 布尔 | 设为 `true` 时进入无窗口模式（不创建 Qt 窗口，自动执行） |
+| `log_file` | 否 | 字符串 | 无窗口运行日志路径（兼容现有多窗口日志协议） |
+| `status_file` | 否 | 字符串 | 无窗口原子状态 JSON 路径 |
+| `result_file` | 否 | 字符串 | 无窗口原子结果 JSON 路径 |
+| `quiet` | 否 | 布尔 | 无窗口模式静默 stdout（日志/状态/结果仍写入），默认 `false` |
 
 ### 2.2 图层选择
 
@@ -104,6 +109,12 @@ JSON 内的 `input`、`output`、`output_dir`、`layer_outputs` 相对路径都�
 - 写 `layers`：只转换列出的层。
 - 多层合并时，每个非空层输出为独立 `%LN<名称>*%` 子层；名称默认使用层号。
 - 多选层合并仅支持 `output_format = "custom"`（自定义 RS-274X）。
+- **图层定义元数据（V30+，可选）**：`layer_definition` 与 `layer_roles_summary`
+  （`fixed_rdl_layers`、`moving_rdl_layers`、`via_layers`、`rdl_layers`、
+  `layer_compensation`）为 DieShiftWorkbench 对接字段。未显式写 `layers`
+  时，GUI 层表与多层 `%LN` 层名可展示元数据层名，层表提示/日志展示功能、重构
+  与补偿信息；显式 `layers` / `layer_outputs` 优先。`layer_compensation` 当前
+  用于展示/元数据兼容，不改写压缩几何。
 
 ### 2.3 压缩参数
 
@@ -262,7 +273,7 @@ GerberSlim V25 run log
 started=2026-12-22 12:00:00
 log=/path/to/GerberSlim.log
 ========================================================================
-2026-12-22 12:00:00 [STATUS] STATUS 启动 · 版本 V29 · 配置文件 /path/GerberSlim.json
+2026-12-22 12:00:00 [STATUS] STATUS 启动 · 版本 V30 · 配置文件 /path/GerberSlim.json
 2026-12-22 12:00:00 [INFO] 运行日志：/path/GerberSlim.log
 2026-12-22 12:00:01 [INFO] 加载启动配置：/path/GerberSlim.json
 ...
@@ -317,3 +328,109 @@ AI/脚本可优先匹配：
 7. 运行期间所有日志与状态写入同一个 `GerberSlim.log`。
 8. 完成/失败/取消写入对应 `STATUS`。
 9. 正常关闭时写入 `STATUS 退出` 并关闭文件。
+
+
+---
+
+## 7. 无窗口模式（V30+，零 Qt）
+
+### 7.1 触发条件（命中任一即进入无窗口，绝不导入 PyQt5）
+
+1. CLI 参数：`--no-window` / `--headless`（也接受 `--no-gui` / `--cli`）、
+   `--config <GerberSlim.json>` / `-c`；`--status-file` / `--result` 等无窗口参数；
+2. 配置文件 JSON 中 `"headless": true` 或 `"no_window": true`（`no_gui` 同义）；
+3. 环境变量 `PLP_WF_HEADLESS=1` 或 `GERBERSLIM_HEADLESS=1`；
+4. 兼容 DieShiftWorkbench 注入：`PLP_WF_STARTUP_CONFIG` 指向配置文件，
+   `PLP_WF_STATUS_FILE` 作为未配置 `status_file` 时的兜底。
+
+配置查找优先级：`--config` > `PLP_WF_STARTUP_CONFIG` > `GERBERSLIM_CONFIG_PATH`
+> exe/软件目录启动 JSON > 当前工作目录启动 JSON。`--config` 相对路径按当前
+工作目录解析；JSON 内的相对路径仍按 JSON 所在目录解析。
+
+### 7.2 CLI 覆盖参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `--no-window` / `--headless` | 强制无窗口模式 |
+| `-c`, `--config <path>` | 指定 `GerberSlim.json` |
+| `--input <path>` / `-o`, `--output <path>` | 覆盖配置输入/输出路径 |
+| `--log` / `--log-file <path>` | 覆盖运行日志路径 |
+| `--status-file <path>` | 覆盖原子状态 JSON 路径 |
+| `--result` / `--result-file` / `--result-json <path>` | 覆盖原子结果 JSON 路径 |
+| `--force` | 允许覆盖已有输出 |
+| `--quiet` | 静默 stdout（日志/状态/结果仍完整写入） |
+
+无窗口模式始终自动加载 `input` 执行转换/压缩（忽略 `auto_start=false`），
+输出至 `output` / `output_dir`。退出码：`0` 成功、`1` 运行/转换失败、`2` 配置/
+参数/路径冲突、`130` 取消。
+
+### 7.3 标准输出与运行日志行
+
+`stdout` 与 `log_file` 同时实时输出：
+
+```text
+[PROGRESS] 45% | 压缩中 3/8 分块
+[OUTPUT] D:/Jobs/panel_compressed.gbr
+[STATUS] STATUS 启动 | 版本 V30 · 输入 D:/Jobs/panel.oas · 无窗口模式
+[STATUS] STATUS 完成 | D:/Jobs/panel_compressed.gbr · 用时 00:00:08
+```
+
+- 进度百分比 0..100 单调递增；常规阶段日志以 `[HH:MM]` 前缀写入。
+- 完成/失败/取消状态行同样包含 `[STATUS] STATUS 完成|失败|已取消 | ...`。
+- 原有 `GerberSlim.log` 解析正则继续可用；最终还会写入带时间戳的
+  `[STATUS] STATUS 完成 · <输出路径> · ...` 以兼容 V25+ Workbench 产物提取。
+
+### 7.4 原子 `status_file`
+
+每个状态变化/进度节流更新原子替换（同目录临时文件 + `os.replace`）：
+
+```json
+{"state": "running", "progress": 45, "message": "压缩中 3/8 分块"}
+```
+
+`state` 取值：`running` / `completed` / `failed` / `cancelled`；`progress` 为
+0..100；`message` 为当前阶段或错误信息。
+
+### 7.5 原子 `result_file`
+
+正常完成、运行失败、配置失败均写入：
+
+```json
+{
+  "ok": true,
+  "state": "completed",
+  "outputs": ["D:/Jobs/panel_compressed.gbr"],
+  "errors": []
+}
+```
+
+失败或取消时 `ok=false`、`state="failed"`，`errors` 为错误信息列表，`outputs`
+保留此前已完成的输出。取消时 `status_file` 为 `cancelled`。
+
+### 7.6 图层定义元数据示例
+
+```json
+{
+  "input": "panel.oas",
+  "output": "out/panel_compressed.gbr",
+  "headless": true,
+  "log_file": "GerberSlim.log",
+  "status_file": "status.json",
+  "result_file": "result.json",
+  "layer_definition": {
+    "layers": [
+      {"layer_key": "10/0", "name": "RDL_Fixed", "function": "线路",
+       "reconstruct": "固定RDL", "compensation_um": 1.5},
+      {"layer_key": "20/0", "name": "RDL_Move", "function": "线路",
+       "reconstruct": "运动RDL", "compensation_um": -2.0}
+    ]
+  },
+  "layer_roles_summary": {
+    "fixed_rdl_layers": ["10/0"],
+    "moving_rdl_layers": ["20/0"],
+    "via_layers": [],
+    "rdl_layers": ["10/0", "20/0"],
+    "layer_compensation": {"10/0": 1.5, "20/0": -2.0}
+  }
+}
+```

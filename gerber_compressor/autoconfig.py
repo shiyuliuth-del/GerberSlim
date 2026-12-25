@@ -9,9 +9,11 @@ behaviour are configured from it.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import copy
 import json
 import math
 import os
+import re
 from typing import Any, Optional
 
 from .model import Options
@@ -49,6 +51,19 @@ class AutoConfig:
     overwrite: bool = True
     auto_start: bool = True
     multi_layer: bool = True
+    # Headless / no-window protocol (V30+).  Both JSON keys map to the same
+    # effective flag; the GUI is never imported when it is active.
+    headless: bool = False
+    no_window: bool = False
+    log_file: Optional[str] = None
+    status_file: Optional[str] = None
+    result_file: Optional[str] = None
+    quiet: bool = False
+    # Optional DieShiftWorkbench "Layer Definition" metadata.  Kept verbatim
+    # for callers/forward compatibility and normalized into layer_metadata.
+    layer_definition: Optional[dict] = None
+    layer_roles_summary: dict = field(default_factory=dict)
+    layer_metadata: dict[int, dict] = field(default_factory=dict)
 
     def resolve(self, path: str) -> str:
         """Resolve a config-relative path (absolute paths are unchanged)."""
@@ -56,6 +71,131 @@ class AutoConfig:
         if os.path.isabs(path):
             return os.path.normpath(path)
         return os.path.normpath(os.path.join(self.base_dir, path))
+
+    # ------------------------------------------------------------------
+    # Layer definition metadata helpers
+    # ------------------------------------------------------------------
+    def layer_info(self, layer) -> dict:
+        number = _parse_layer_number(layer)
+        if number is None:
+            return {}
+        info = self.layer_metadata.get(number)
+        return copy.deepcopy(info) if info else {}
+
+    def layer_display_name(self, layer) -> str:
+        info = self.layer_info(layer)
+        return str(info.get("name") or "").strip()
+
+    def layer_compensation_um(self, layer) -> float:
+        info = self.layer_info(layer)
+        try:
+            value = float(info.get("compensation_um") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        return value if math.isfinite(value) else 0.0
+
+    def layer_roles(self, layer) -> list[str]:
+        info = self.layer_info(layer)
+        roles = list(info.get("roles") or [])
+        if not roles:
+            fn = str(info.get("function") or "").strip()
+            rec = str(info.get("reconstruct") or "").strip()
+            if rec and rec not in ("不参与",):
+                roles.append(rec)
+            elif fn and fn not in ("不参与",):
+                roles.append(fn)
+        return roles
+
+    def layer_tooltip(self, layer) -> str:
+        info = self.layer_info(layer)
+        if not info:
+            return ""
+        parts: list[str] = []
+        if info.get("name"):
+            parts.append(str(info['name']))
+        fn = str(info.get("function") or "").strip()
+        if fn and fn != "不参与":
+            parts.append(f"功能：{fn}")
+        rec = str(info.get("reconstruct") or "").strip()
+        if rec and rec != "不参与":
+            parts.append(f"重构：{rec}")
+        comp = self.layer_compensation_um(layer)
+        if abs(comp) > 1e-9:
+            parts.append(f"补偿：{comp:+g} µm")
+        if info.get("visible") is False:
+            parts.append("可见：否")
+        return "图层定义：" + " · ".join(parts) if parts else ""
+
+    def default_layer_names(self, layers) -> dict[int, str]:
+        """Return valid, case-insensitively unique metadata layer names."""
+        from .layer_spec import LayerSpecError, normalize_layer_name
+
+        out: dict[int, str] = {}
+        used: set[str] = set()
+        for raw_layer in layers or ():
+            layer = _parse_layer_number(raw_layer)
+            if layer is None:
+                continue
+            raw_name = self.layer_display_name(layer)
+            if not raw_name:
+                continue
+            try:
+                name = normalize_layer_name(raw_name)
+            except LayerSpecError:
+                continue
+            key = name.casefold()
+            if key in used:
+                continue
+            used.add(key)
+            out[layer] = name
+        return out
+
+    def metadata_summary_text(self) -> str:
+        """Human-readable layer definition/roles/compensation summary."""
+        parts: list[str] = []
+        names: list[str] = []
+        for layer in sorted(self.layer_metadata):
+            info = self.layer_metadata[layer]
+            if info.get("name"):
+                label = info.get("layer_key") or str(layer)
+                names.append(f"{label}:{info['name']}")
+        if names:
+            parts.append("层名=" + ", ".join(names))
+        labels = (
+            ("fixed_rdl_layers", "固定RDL"),
+            ("moving_rdl_layers", "运动RDL"),
+            ("via_layers", "过孔"),
+            ("rdl_layers", "线路"),
+        )
+        for key, label in labels:
+            value = self.layer_roles_summary.get(key)
+            if value:
+                if isinstance(value, dict):
+                    text = ",".join(str(k) for k in value.keys())
+                elif isinstance(value, (list, tuple, set)):
+                    text = ",".join(str(x) for x in value)
+                else:
+                    text = str(value)
+                if text:
+                    parts.append(f"{label}={text}")
+        comps = self.layer_roles_summary.get("layer_compensation")
+        if isinstance(comps, dict) and comps:
+            ctext = ", ".join(
+                f"{k}:{float(v):+g}µm"
+                for k, v in comps.items()
+                if not isinstance(v, bool)
+                and isinstance(v, (int, float))
+                and math.isfinite(float(v))
+                and abs(float(v)) > 1e-9
+            )
+            if ctext:
+                parts.append("补偿=" + ctext)
+        if not parts and self.layer_metadata:
+            for layer in sorted(self.layer_metadata):
+                tip = self.layer_tooltip(layer)
+                if tip:
+                    parts.append(tip.replace("图层定义：", "", 1))
+        return "图层定义：" + " | ".join(parts) if parts else ""
 
 
 def software_config_dir() -> str:
@@ -170,6 +310,258 @@ def _normalize_format(value: Any) -> str:
         return get_profile(text).id
     except Exception as exc:
         raise AutoConfigError(f"未知的输出 Gerber 版本格式: {value!r}") from exc
+
+
+def _parse_layer_number(value) -> Optional[int]:
+    """Best-effort conversion of layer keys like ``"10/0"`` or 10 to int."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer() and value >= 0:
+            return int(value)
+        return None
+    if isinstance(value, dict):
+        for key in ("layer", "id", "number", "layerno", "layer_key"):
+            if key in value:
+                parsed = _parse_layer_number(value[key])
+                if parsed is not None:
+                    return parsed
+        return None
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            parsed = _parse_layer_number(item)
+            if parsed is not None:
+                return parsed
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    m = re.match(r"^(\d+)", text)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _parse_layer_numbers(value) -> list[int]:
+    """Parse a role layer list into ordered unique integer layer numbers."""
+    out: list[int] = []
+    if value is None:
+        return out
+    if isinstance(value, dict):
+        if any(k in value for k in ("layer", "id", "number", "layerno", "layer_key")):
+            values = [value]
+        else:
+            values = list(value.keys())
+    elif isinstance(value, (list, tuple, set)):
+        values = list(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return out
+        if text[0] in "[{":
+            try:
+                loaded = json.loads(text)
+                return _parse_layer_numbers(loaded)
+            except Exception:
+                pass
+        values = [p for p in re.split(r"[,，;\s]+", text) if p]
+    else:
+        values = [value]
+    for item in values:
+        layer = _parse_layer_number(item)
+        if layer is not None and layer not in out:
+            out.append(layer)
+    return out
+
+
+def _parse_compensation_map(value) -> dict[int, float]:
+    out: dict[int, float] = {}
+    if isinstance(value, dict):
+        items = value.items()
+    elif isinstance(value, (list, tuple)):
+        converted = []
+        for item in value:
+            if isinstance(item, dict):
+                layer_val = _first(
+                    item, ("layer", "layer_key", "id", "number"), _MISSING
+                )
+                comp_val = _first(
+                    item,
+                    ("compensation_um", "compensation", "value", "um", "offset"),
+                    _MISSING,
+                )
+                if layer_val is not _MISSING and comp_val is not _MISSING:
+                    converted.append((layer_val, comp_val))
+        items = converted
+    else:
+        return out
+    for key, raw_val in items:
+        if isinstance(raw_val, bool):
+            continue
+        try:
+            comp = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(comp):
+            continue
+        layer = _parse_layer_number(key)
+        if layer is None:
+            continue
+        out[layer] = comp
+    return out
+
+
+def _build_layer_metadata(
+    layer_definition: Optional[dict],
+    layer_roles_summary: Optional[dict],
+    source: Optional[dict] = None,
+) -> tuple[dict[int, dict], dict]:
+    """Merge layer_definition rows and layer_roles_summary into a lookup."""
+    meta: dict[int, dict] = {}
+
+    def blank(layer: int) -> dict:
+        return {
+            "layer": layer,
+            "layer_key": str(layer),
+            "datatype": 0,
+            "name": "",
+            "function": "",
+            "reconstruct": "",
+            "compensation_um": 0.0,
+            "visible": True,
+            "roles": [],
+        }
+
+    def ensure(layer: int) -> dict:
+        info = meta.get(layer)
+        if info is None:
+            info = blank(layer)
+            meta[layer] = info
+        return info
+
+    if isinstance(layer_definition, dict):
+        rows = layer_definition.get("layers")
+        if isinstance(rows, list):
+            for idx, item in enumerate(rows):
+                if not isinstance(item, dict):
+                    continue
+                layer = _parse_layer_number(
+                    _first(
+                        item,
+                        ("layer", "layer_key", "id", "number", "layerno", "index"),
+                        _MISSING,
+                    )
+                )
+                if layer is None:
+                    layer = idx + 1
+                info = ensure(layer)
+                if item.get("layer_key"):
+                    info["layer_key"] = str(item["layer_key"]).strip()
+                else:
+                    dt = _first(item, ("datatype",), 0)
+                    try:
+                        dt_int = int(dt)
+                    except (TypeError, ValueError):
+                        dt_int = 0
+                    info["layer_key"] = f"{layer}/{dt_int}"
+                dt = _first(item, ("datatype",), _MISSING)
+                if dt is not _MISSING:
+                    try:
+                        info["datatype"] = int(dt)
+                    except (TypeError, ValueError):
+                        pass
+                name = _first(item, ("name", "layer_name", "label", "title"), "")
+                if str(name or "").strip():
+                    info["name"] = str(name).strip()
+                for field in ("function", "reconstruct"):
+                    val = _first(item, (field,), "")
+                    if str(val or "").strip():
+                        info[field] = str(val).strip()
+                if "visible" in item:
+                    try:
+                        info["visible"] = _as_bool(item["visible"], "visible")
+                    except AutoConfigError:
+                        pass
+                comp = item.get("compensation_um")
+                if comp is not None and not isinstance(comp, bool):
+                    try:
+                        cval = float(comp)
+                        if math.isfinite(cval):
+                            info["compensation_um"] = cval
+                    except (TypeError, ValueError):
+                        pass
+        # Some producers put role keys directly inside layer_definition.
+        for key in (
+            "fixed_rdl_layers",
+            "moving_rdl_layers",
+            "via_layers",
+            "rdl_layers",
+            "layer_compensation",
+        ):
+            if key not in (layer_roles_summary or {}) and key in layer_definition:
+                layer_roles_summary = dict(layer_roles_summary or {})
+                layer_roles_summary[key] = layer_definition[key]
+
+    summary = dict(layer_roles_summary or {})
+    if isinstance(source, dict):
+        for key in (
+            "fixed_rdl_layers",
+            "moving_rdl_layers",
+            "via_layers",
+            "rdl_layers",
+            "layer_compensation",
+        ):
+            if key not in summary and key in source and source[key] is not None:
+                summary[key] = source[key]
+    # Keep the standard five keys available through AutoConfig even when a
+    # producer only supplied layer_definition rows.
+    normalized_summary = dict(summary)
+    for key in ("fixed_rdl_layers", "moving_rdl_layers", "via_layers", "rdl_layers"):
+        normalized_summary.setdefault(key, [])
+    normalized_summary.setdefault("layer_compensation", {})
+
+    role_specs = (
+        ("fixed_rdl_layers", "固定RDL", "重建", "固定RDL"),
+        ("moving_rdl_layers", "运动RDL", "重建", "运动RDL"),
+        ("via_layers", "过孔", "功能", "过孔"),
+        ("rdl_layers", "线路", "功能", "线路"),
+    )
+    for key, label, target_field, target_value in role_specs:
+        for layer in _parse_layer_numbers(summary.get(key)):
+            info = ensure(layer)
+            if label not in info["roles"]:
+                info["roles"].append(label)
+            field = "reconstruct" if target_field == "重建" else "function"
+            if not info.get(field) or info.get(field) == "不参与":
+                info[field] = target_value
+    for layer, comp in _parse_compensation_map(summary.get("layer_compensation")).items():
+        info = ensure(layer)
+        info["compensation_um"] = comp
+    # Derive role labels from explicit function/reconstruct rows too.
+    for info in meta.values():
+        rec = str(info.get("reconstruct") or "").strip()
+        fn = str(info.get("function") or "").strip()
+        if rec and rec != "不参与" and rec not in info["roles"]:
+            info["roles"].append(rec)
+        if fn and fn != "不参与" and fn not in info["roles"]:
+            info["roles"].append(fn)
+    return meta, normalized_summary
+
+
+def _optional_path(value: Any, base_dir: str) -> Optional[str]:
+    if value is None or value is _MISSING:
+        return None
+    if isinstance(value, (dict, list, tuple)):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    expanded = os.path.expanduser(os.path.expandvars(text))
+    if os.path.isabs(expanded):
+        return os.path.normpath(expanded)
+    return os.path.normpath(os.path.join(base_dir, expanded))
 
 
 def _parse_layers(value: Any):
@@ -487,6 +879,65 @@ def load_startup_config(path: str) -> AutoConfig:
     )
     multi_layer = _as_bool(multi_val, "multi_layer")
 
+    # Headless / no-window flags.  "no_window" is an accepted alias and the
+    # effective flag is exposed through both attributes for compatibility.
+    headless = False
+    for key in ("headless", "no_window", "no_gui"):
+        val = _first(source, (key,), _MISSING)
+        if val is not _MISSING:
+            if _as_bool(val, key):
+                headless = True
+    no_window = headless
+
+    log_file = _optional_path(
+        _first(source, ("log_file", "log_path", "log"), _MISSING), base_dir
+    )
+    status_file = _optional_path(
+        _first(source, ("status_file", "status_path", "status_json"), _MISSING),
+        base_dir,
+    )
+    result_file = _optional_path(
+        _first(
+            source,
+            ("result_file", "result_path", "result_json", "result"),
+            _MISSING,
+        ),
+        base_dir,
+    )
+    quiet_val = _first(source, ("quiet", "silent"), _MISSING)
+    quiet = _as_bool(quiet_val, "quiet") if quiet_val is not _MISSING else False
+
+    ld_raw = _first(
+        source, ("layer_definition", "layer_definition_metadata", "图层定义"), _MISSING
+    )
+    layer_definition: Optional[dict] = None
+    if isinstance(ld_raw, dict):
+        layer_definition = copy.deepcopy(ld_raw)
+    elif isinstance(ld_raw, str) and ld_raw.strip():
+        cand = _optional_path(ld_raw, base_dir)
+        if cand and os.path.isfile(cand):
+            try:
+                with open(cand, "r", encoding="utf-8-sig") as f:
+                    loaded_ld = json.load(f)
+                if isinstance(loaded_ld, dict):
+                    layer_definition = loaded_ld
+            except Exception:
+                layer_definition = None
+    summary_raw = _first(
+        source,
+        (
+            "layer_roles_summary",
+            "layer_role_summary",
+            "layer_roles",
+            "图层角色摘要",
+        ),
+        _MISSING,
+    )
+    raw_summary = copy.deepcopy(summary_raw) if isinstance(summary_raw, dict) else {}
+    layer_metadata, layer_roles_summary = _build_layer_metadata(
+        layer_definition, raw_summary, source
+    )
+
     return AutoConfig(
         config_path=config_path,
         base_dir=base_dir,
@@ -499,4 +950,13 @@ def load_startup_config(path: str) -> AutoConfig:
         overwrite=overwrite,
         auto_start=auto_start,
         multi_layer=multi_layer,
+        headless=headless,
+        no_window=no_window,
+        log_file=log_file,
+        status_file=status_file,
+        result_file=result_file,
+        quiet=quiet,
+        layer_definition=layer_definition,
+        layer_roles_summary=layer_roles_summary,
+        layer_metadata=layer_metadata,
     )

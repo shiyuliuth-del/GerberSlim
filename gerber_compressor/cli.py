@@ -27,7 +27,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="gerberslim",
         description="超大 Gerber (RS-274X/X2) 流式几何压缩器",
     )
-    p.add_argument("input", help="输入 Gerber 文件")
+    p.add_argument("input", nargs="?", help="输入 Gerber 文件")
     p.add_argument("-o", "--output", help="输出文件（默认加 _compressed）")
     p.add_argument("--tolerance-um", type=float, default=0.5,
                    help="最大几何偏差，单位 µm（默认 0.5）")
@@ -66,6 +66,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="覆盖已有输出")
     p.add_argument("--log", default=None,
                    help="运行日志文件（默认与 exe/项目同目录的 GerberSlim.log）")
+    p.add_argument("--no-window", "--headless", dest="headless",
+                   action="store_true",
+                   help="无窗口模式（等同 GerberSlim.json headless=true）")
+    p.add_argument("-c", "--config", default=None,
+                   help="无窗口模式配置文件 GerberSlim.json")
+    p.add_argument("--status-file", default=None,
+                   help="无窗口模式原子状态 JSON 输出路径")
+    p.add_argument("--result", "--result-file", "--result-json",
+                   dest="result_file", default=None,
+                   help="无窗口模式结果 JSON 输出路径")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
@@ -73,7 +83,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     mp.freeze_support()
-    args = build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Intercept headless invocations (--no-window/--headless/--config,
+    # PLP_WF_HEADLESS / GERBERSLIM_HEADLESS env, or JSON headless=true)
+    # before argparse requires the legacy positional input argument.
+    from .headless import maybe_run_headless
+    headless_rc = maybe_run_headless(raw_argv, cli_mode=True)
+    if headless_rc is not None:
+        return headless_rc
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
+    if not args.input:
+        parser.error("the following arguments are required: input")
     inp = os.path.abspath(args.input)
     if not os.path.isfile(inp):
         print(f"输入文件不存在: {inp}", file=sys.stderr)

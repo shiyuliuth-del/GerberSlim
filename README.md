@@ -21,6 +21,21 @@ Gerber 与压缩结果都会保留（默认 `<名称>_converted.gbr` 与
 
 ---
 
+## V30 更新（无窗口模式 + DieShiftWorkbench「图层定义」元数据）
+
+- **完全无窗口模式（零 Qt / 零 GUI）**：
+  - 支持 CLI `--no-window` / `--headless`、`--config <GerberSlim.json>`；JSON 中 `"headless": true` 或 `"no_window": true`；环境变量 `PLP_WF_HEADLESS=1` / `GERBERSLIM_HEADLESS=1`（也兼容 `PLP_WF_STARTUP_CONFIG`）。命中任一条件即不导入 PyQt5、不创建任何窗口。
+  - 自动加载 `input` 并执行转换/压缩，输出到 `output` / `output_dir`（无窗口模式下始终自动运行，不等待 `auto_start`）。
+  - 标准输出与 `log_file` 实时输出机器可读行：`[PROGRESS] 45% | ...`、`[STATUS] STATUS 完成 | ...`、`[OUTPUT] <路径>`。
+  - 原子写入 `status_file`（`{"state": "running|completed|failed|cancelled", "progress": 0..100, "message": "..."}`）与 `result_file`（`{"ok": true|false, "state": "completed|failed", "outputs": [...], "errors": [...]}`）；配置错误也落盘失败状态/结果并返回退出码 2。
+  - 兼容 CLI 覆盖：`--input`、`-o/--output`、`--log`、`--status-file`、`--result/--result-file/--result-json`、`--force`、`--quiet`；`gerberslim` 控制台入口同样支持无窗口分发。
+- **图层定义元数据兼容**：
+  - `GerberSlim.json` 接受可选 `layer_definition` 与 `layer_roles_summary`（`fixed_rdl_layers`、`moving_rdl_layers`、`via_layers`、`rdl_layers`、`layer_compensation`）。
+  - 未显式指定 `layers` 时：GUI 层表展示元数据层名与功能/重构/补偿提示，多层合并输出使用元数据层名作为 `%LN` 层名；日志展示层名、角色与补偿摘要。显式 `layers`/`layer_outputs` 仍保持原有优先级。
+  - 另支持顶层同类字段及 `.layerdef.json` 路径；元数据校验宽容，不影响旧配置解析。
+- **向后兼容**：现有 GUI 启动、`GerberSlim.json` 协议、单文件日志、压缩算法与默认策略完全不变。
+- **测试**：自动化测试新增无窗口模式、环境变量/JSON 触发、零 Qt 导入、原子状态/结果、失败路径、图层元数据 GUI/多层输出回归。
+
 ## V29 更新（Opus 5.6 审计修复与速度优化）
 
 - **修复封装宏 RDP 破坏细长/缺口几何**：V28 的容差 RDP 会把 L 形细臂、窄缺口、cut-in 孔大面积削掉。V29 改为**只删除严格共线的中间顶点**（0 偏差、面积/拓扑不变），并加入 L-pad/notch 面积不变测试。

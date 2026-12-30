@@ -17,21 +17,31 @@ import re
 from typing import Any, Optional
 
 from .model import Options
+from .platform_utils import env_flag, software_dir_str
 from .profiles import DEFAULT_PROFILE_ID, PROFILES, get_profile
 
 
-# Ordered candidate names.  If none of these exists, a single ``*.json`` file
-# in the software directory is used; multiple ambiguous JSON files are ignored
-# so unrelated configuration files cannot trigger unintended compression.
+# Ordered candidate names.  If none of these exists, a single ``*.startup.json``
+# or a single ``*.json`` file in the software directory is used; multiple
+# ambiguous JSON files are ignored so unrelated configuration files cannot
+# trigger unintended compression.
 CONFIG_FILENAMES = (
     "GerberSlim.json",
     "gerberslim.json",
+    "GerberSlim.startup.json",
+    "gerberslim.startup.json",
+    "startup_config.json",
     "config.json",
     "autoconfig.json",
     "自动配置.json",
     "配置文件.json",
     "配置.json",
 )
+
+_DRAWING_EXTS = {
+    ".gds", ".gds2", ".gdsii", ".oas", ".oasis",
+    ".gbr", ".ger", ".art", ".pho", ".gtl", ".gbl", ".gko", ".gts", ".gbs",
+}
 
 
 class AutoConfigError(ValueError):
@@ -50,7 +60,6 @@ class AutoConfig:
     options: Options = field(default_factory=Options)
     overwrite: bool = True
     auto_start: bool = True
-    multi_layer: bool = True
     # Headless / no-window protocol (V30+).  Both JSON keys map to the same
     # effective flag; the GUI is never imported when it is active.
     headless: bool = False
@@ -58,7 +67,14 @@ class AutoConfig:
     log_file: Optional[str] = None
     status_file: Optional[str] = None
     result_file: Optional[str] = None
+    cancel_file: Optional[str] = None
     quiet: bool = False
+    auto_close_on_finish: bool = False
+    auto_close_on_error: bool = False
+    workbench_mode: bool = False
+    job_dir: Optional[str] = None
+    job_name: Optional[str] = None
+    initial_tab: Optional[str] = None
     # Optional DieShiftWorkbench "Layer Definition" metadata.  Kept verbatim
     # for callers/forward compatibility and normalized into layer_metadata.
     layer_definition: Optional[dict] = None
@@ -200,15 +216,35 @@ class AutoConfig:
 
 def software_config_dir() -> str:
     """Directory next to the packaged exe, or the source project directory."""
-    import sys
-    from pathlib import Path
+    return software_dir_str()
 
+
+def _env_path_value(name: str) -> Optional[str]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    expanded = os.path.expanduser(os.path.expandvars(raw))
+    return os.path.normpath(os.path.abspath(expanded))
+
+
+def _discover_single_drawing(path: str) -> Optional[str]:
+    """Return *path* if it is a drawing file, or the sole drawing inside a dir."""
+    if os.path.isfile(path):
+        return os.path.normpath(os.path.abspath(path))
+    if not os.path.isdir(path):
+        return None
     try:
-        if getattr(sys, "frozen", False):
-            return os.path.dirname(os.path.abspath(sys.executable))
-        return str(Path(__file__).resolve().parent.parent)
-    except Exception:
-        return os.getcwd()
+        matches = [
+            os.path.normpath(os.path.join(path, name))
+            for name in sorted(os.listdir(path))
+            if os.path.splitext(name)[1].lower() in _DRAWING_EXTS
+            and os.path.isfile(os.path.join(path, name))
+        ]
+    except OSError:
+        return None
+    if len(matches) == 1:
+        return matches[0]
+    return None
 
 
 def find_startup_config(directory: Optional[str] = None) -> Optional[str]:
@@ -220,16 +256,26 @@ def find_startup_config(directory: Optional[str] = None) -> Optional[str]:
         candidate = os.path.join(root, name)
         if os.path.isfile(candidate):
             return candidate
-    # Fallback: any single .json file placed beside the executable.
     try:
-        jsons = [
-            os.path.join(root, name)
-            for name in sorted(os.listdir(root))
-            if name.lower().endswith(".json")
-            and os.path.isfile(os.path.join(root, name))
-        ]
+        entries = sorted(os.listdir(root))
     except OSError:
         return None
+    # Prefer a single *.startup.json before generic *.json fallback.
+    startups = [
+        os.path.join(root, name)
+        for name in entries
+        if name.lower().endswith(".startup.json")
+        and os.path.isfile(os.path.join(root, name))
+    ]
+    if len(startups) == 1:
+        return startups[0]
+    # Fallback: any single .json file placed beside the executable.
+    jsons = [
+        os.path.join(root, name)
+        for name in entries
+        if name.lower().endswith(".json")
+        and os.path.isfile(os.path.join(root, name))
+    ]
     if len(jsons) == 1:
         return jsons[0]
     return None
@@ -291,15 +337,27 @@ def _normalize_format(value: Any) -> str:
     key = text.lower()
     if key in PROFILES:
         return key
+    if key in (
+        "custom",
+        "custom_rs274x",
+        "自定义",
+        "自定义rs-274x",
+        "自定义rs-274x（默认）",
+        "自定义rs274x",
+    ):
+        raise AutoConfigError(
+            "已取消自定义RS-274X模式，仅支持标准 Gerber 格式（x1 / x2 / x3）"
+        )
     aliases = {
-        "自定义rs-274x": "custom",
-        "自定义rs-274x（默认）": "custom",
-        "自定义": "custom",
-        "custom_rs274x": "custom",
-        "自定义rs274x": "custom",
         "x1": "x1",
+        "gerber x1": "x1",
+        "gerber_x1": "x1",
         "x2": "x2",
+        "gerber x2": "x2",
+        "gerber_x2": "x2",
         "x3": "x3",
+        "gerber x3": "x3",
+        "gerber_x3": "x3",
     }
     if key in aliases:
         return aliases[key]
@@ -684,19 +742,36 @@ def load_startup_config(path: str) -> AutoConfig:
     elif nested is not None:
         raise AutoConfigError("配置项 options 必须是对象 { ... }")
 
+    wf_input_dir = _env_path_value("PLP_WF_INPUT_DIR")
+    wf_output_dir = _env_path_value("PLP_WF_OUTPUT_DIR")
+    wf_job_dir = _env_path_value("PLP_WF_JOB_DIR")
+    wf_job_name = os.environ.get("PLP_WF_JOB_NAME", "").strip() or None
+    workbench_mode = env_flag("DIE_SHIFT_WORKBENCH", False)
+
     input_val = _first(
         source,
         ("input", "input_path", "input_file", "file", "drawing", "source", "输入", "输入文件", "图纸", "图纸路径"),
         _MISSING,
     )
-    if input_val is _MISSING or not str(input_val).strip():
+    input_path: Optional[str] = None
+    if input_val is not _MISSING and str(input_val).strip():
+        input_str = os.path.expanduser(os.path.expandvars(str(input_val).strip()))
+        if os.path.isabs(input_str):
+            input_path = os.path.normpath(input_str)
+        else:
+            candidate = os.path.normpath(os.path.join(base_dir, input_str))
+            if os.path.isfile(candidate):
+                input_path = candidate
+            elif wf_input_dir and os.path.isfile(os.path.join(wf_input_dir, input_str)):
+                input_path = os.path.normpath(os.path.join(wf_input_dir, input_str))
+            elif wf_job_dir and os.path.isfile(os.path.join(wf_job_dir, input_str)):
+                input_path = os.path.normpath(os.path.join(wf_job_dir, input_str))
+            else:
+                input_path = candidate
+    elif wf_input_dir:
+        input_path = _discover_single_drawing(wf_input_dir)
+    if not input_path:
         raise AutoConfigError("配置缺少 input（输入图纸路径）")
-    input_str = os.path.expanduser(os.path.expandvars(str(input_val).strip()))
-    input_path = (
-        os.path.normpath(input_str)
-        if os.path.isabs(input_str)
-        else os.path.normpath(os.path.join(base_dir, input_str))
-    )
     if not os.path.isfile(input_path):
         raise AutoConfigError(f"输入图纸不存在或不是文件: {input_path}")
 
@@ -721,6 +796,8 @@ def load_startup_config(path: str) -> AutoConfig:
             if os.path.isabs(od)
             else os.path.normpath(os.path.join(base_dir, od))
         )
+    elif output_path is None and wf_output_dir:
+        output_dir = wf_output_dir
 
     layer_val = _first(
         source,
@@ -760,40 +837,22 @@ def load_startup_config(path: str) -> AutoConfig:
         val = _first(source, (field_name,), _MISSING)
         if val is not _MISSING:
             opts_kwargs[field_name] = _as_bool(val, field_name)
-    package_safe = _first(
+    no_compress_val = _first(
         source,
         (
-            "package_safe", "package_aware", "package_mode",
-            "封装安全", "封装计数安全", "封装安全模式",
+            "no_compress", "uncompressed", "skip_compression", "convert_only",
+            "不压缩", "不压缩模式", "仅转换不压缩",
         ),
         _MISSING,
     )
-    if package_safe is not _MISSING:
-        opts_kwargs["package_safe"] = _as_bool(package_safe, "package_safe")
-    package_group = _first(
-        source,
-        ("package_group", "package_macro_group", "封装分组", "整包宏分组"),
-        _MISSING,
-    )
-    if package_group is not _MISSING:
-        opts_kwargs["package_group"] = _as_bool(package_group, "package_group")
-    macro_safe = _first(
-        source,
-        (
-            "macro_safe", "no_polygon_macros", "no_shape_macros",
-            "禁用逐图形宏", "逐图形宏安全", "宏安全",
-        ),
-        _MISSING,
-    )
-    if macro_safe is not _MISSING:
-        opts_kwargs["macro_safe"] = _as_bool(macro_safe, "macro_safe")
-    v23_exact = _first(
-        source, ("v23_exact", "legacy_v23", "V23原始", "完全V23"), _MISSING
-    )
-    if v23_exact is not _MISSING and _as_bool(v23_exact, "v23_exact"):
-        opts_kwargs["macro_safe"] = False
-        opts_kwargs["package_safe"] = False
-        opts_kwargs["package_group"] = False
+    if no_compress_val is not _MISSING:
+        opts_kwargs["no_compress"] = _as_bool(no_compress_val, "no_compress")
+    else:
+        compress_val = _first(
+            source, ("compress", "enable_compression", "压缩"), _MISSING
+        )
+        if compress_val is not _MISSING:
+            opts_kwargs["no_compress"] = not _as_bool(compress_val, "compress")
     # Also accept the common UI/CLI names for negated options.
     no_lines = _first(source, ("no_lines",), _MISSING)
     if no_lines is not _MISSING:
@@ -819,11 +878,36 @@ def load_startup_config(path: str) -> AutoConfig:
     workers = _first(source, ("workers", "processes", "jobs", "并行进程", "进程数"), _MISSING)
     if workers is not _MISSING:
         opts_kwargs["workers"] = _as_int(workers, "workers")
+    mem_caps_gb: list[float] = []
     memory = _first(
         source, ("memory_limit_gb", "memory_gb", "memory", "内存", "内存预算"), _MISSING
     )
     if memory is not _MISSING:
-        opts_kwargs["memory_limit_gb"] = _as_float(memory, "memory_limit_gb")
+        mem_gb = _as_float(memory, "memory_limit_gb")
+        if mem_gb < 0:
+            raise AutoConfigError(f"配置项 memory_limit_gb 不能为负数: {mem_gb!r}")
+        if mem_gb > 0:
+            mem_caps_gb.append(mem_gb)
+    memory_mb = _first(
+        source, ("memory_mb", "memory_limit_mb", "max_memory_mb", "内存MB"), _MISSING
+    )
+    if memory_mb is not _MISSING:
+        mem_mb_val = _as_float(memory_mb, "memory_mb")
+        if mem_mb_val < 0:
+            raise AutoConfigError(f"配置项 memory_mb 不能为负数: {mem_mb_val!r}")
+        if mem_mb_val > 0:
+            mem_caps_gb.append(mem_mb_val / 1024.0)
+    if mem_caps_gb:
+        opts_kwargs["memory_limit_gb"] = min(mem_caps_gb)
+
+    # Enforce DieShiftWorkbench environment hard upper bounds when present.
+    from .hardware import env_memory_limit_gb, env_worker_limit
+    env_w_cap = env_worker_limit()
+    if env_w_cap is not None and opts_kwargs.get("workers", 0) > 0:
+        opts_kwargs["workers"] = min(opts_kwargs["workers"], env_w_cap)
+    env_m_cap = env_memory_limit_gb()
+    if env_m_cap is not None and opts_kwargs.get("memory_limit_gb", 0.0) > 0.0:
+        opts_kwargs["memory_limit_gb"] = min(opts_kwargs["memory_limit_gb"], env_m_cap)
     chunk = _first(source, ("chunk_size_mb", "chunk_mb", "chunk", "分块", "分块大小"), _MISSING)
     if chunk is not _MISSING:
         val = _as_float(chunk, "chunk_size_mb")
@@ -848,9 +932,16 @@ def load_startup_config(path: str) -> AutoConfig:
     if compat_val is not _MISSING:
         opts_kwargs["fast_mode"] = not _as_bool(compat_val, "compat")
     if layers is not None:
-        opts_kwargs["gds_layers"] = ",".join(str(x) for x in layers)
+        if len(layers) == 1:
+            opts_kwargs["gds_layers"] = str(layers[0])
     elif source.get("gds_layers") is not None:
-        opts_kwargs["gds_layers"] = str(source.get("gds_layers"))
+        raw_gl = str(source.get("gds_layers")).strip()
+        if raw_gl:
+            parsed_gl, _ = _parse_layers(raw_gl)
+            if parsed_gl is not None:
+                layers = parsed_gl
+                if len(parsed_gl) == 1:
+                    opts_kwargs["gds_layers"] = str(parsed_gl[0])
 
     options = Options(**opts_kwargs)
     try:
@@ -875,9 +966,10 @@ def load_startup_config(path: str) -> AutoConfig:
     multi_val = _first(
         source,
         ("multi_layer", "multi_gerber", "multilayer", "多层Gerber", "多层gerber", "多层"),
-        True,
+        _MISSING,
     )
-    multi_layer = _as_bool(multi_val, "multi_layer")
+    if multi_val is not _MISSING and _as_bool(multi_val, "multi_layer"):
+        raise AutoConfigError("已删除多层Gerber功能，一张图纸只能有一层图形")
 
     # Headless / no-window flags.  "no_window" is an accepted alias and the
     # effective flag is exposed through both attributes for compatibility.
@@ -892,20 +984,73 @@ def load_startup_config(path: str) -> AutoConfig:
     log_file = _optional_path(
         _first(source, ("log_file", "log_path", "log"), _MISSING), base_dir
     )
-    status_file = _optional_path(
-        _first(source, ("status_file", "status_path", "status_json"), _MISSING),
-        base_dir,
+    status_file = (
+        _optional_path(
+            _first(source, ("status_file", "status_path", "status_json"), _MISSING),
+            base_dir,
+        )
+        or _env_path_value("PLP_WF_STATUS_FILE")
+        or _env_path_value("GERBERSLIM_STATUS_FILE")
     )
-    result_file = _optional_path(
-        _first(
-            source,
-            ("result_file", "result_path", "result_json", "result"),
-            _MISSING,
-        ),
-        base_dir,
+    result_file = (
+        _optional_path(
+            _first(
+                source,
+                ("result_file", "result_path", "result_json", "result"),
+                _MISSING,
+            ),
+            base_dir,
+        )
+        or _env_path_value("PLP_WF_RESULT_FILE")
+        or _env_path_value("GERBERSLIM_RESULT_FILE")
+    )
+    cancel_file = (
+        _optional_path(
+            _first(
+                source,
+                ("cancel_file", "cancel_path", "stop_file", "abort_file", "取消文件"),
+                _MISSING,
+            ),
+            base_dir,
+        )
+        or _env_path_value("PLP_WF_CANCEL_FILE")
+        or _env_path_value("GERBERSLIM_CANCEL_FILE")
     )
     quiet_val = _first(source, ("quiet", "silent"), _MISSING)
     quiet = _as_bool(quiet_val, "quiet") if quiet_val is not _MISSING else False
+
+    close_fin_val = _first(
+        source,
+        (
+            "auto_close_on_finish", "auto_close", "close_on_finish",
+            "exit_on_finish", "完成后自动关闭", "完成后自动退出",
+        ),
+        _MISSING,
+    )
+    auto_close_on_finish = (
+        _as_bool(close_fin_val, "auto_close_on_finish")
+        if close_fin_val is not _MISSING
+        else env_flag("PLP_WF_AUTO_CLOSE_ON_FINISH", False)
+    )
+    close_err_val = _first(
+        source,
+        (
+            "auto_close_on_error", "close_on_error", "exit_on_error",
+            "出错后自动关闭", "失败后自动退出",
+        ),
+        _MISSING,
+    )
+    auto_close_on_error = (
+        _as_bool(close_err_val, "auto_close_on_error")
+        if close_err_val is not _MISSING
+        else env_flag("PLP_WF_AUTO_CLOSE_ON_ERROR", False)
+    )
+    tab_val = _first(source, ("initial_tab", "tab"), _MISSING)
+    initial_tab = (
+        str(tab_val).strip()
+        if (tab_val is not _MISSING and str(tab_val).strip())
+        else (os.environ.get("PLP_WF_INITIAL_TAB", "").strip() or None)
+    )
 
     ld_raw = _first(
         source, ("layer_definition", "layer_definition_metadata", "图层定义"), _MISSING
@@ -949,13 +1094,19 @@ def load_startup_config(path: str) -> AutoConfig:
         options=options,
         overwrite=overwrite,
         auto_start=auto_start,
-        multi_layer=multi_layer,
         headless=headless,
         no_window=no_window,
         log_file=log_file,
         status_file=status_file,
         result_file=result_file,
+        cancel_file=cancel_file,
         quiet=quiet,
+        auto_close_on_finish=auto_close_on_finish,
+        auto_close_on_error=auto_close_on_error,
+        workbench_mode=workbench_mode,
+        job_dir=wf_job_dir,
+        job_name=wf_job_name,
+        initial_tab=initial_tab,
         layer_definition=layer_definition,
         layer_roles_summary=layer_roles_summary,
         layer_metadata=layer_metadata,

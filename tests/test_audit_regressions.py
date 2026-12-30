@@ -113,7 +113,7 @@ class TeardropGeometryTests(unittest.TestCase):
             # still covers the source teardrop wings.
             self.assertGreater(len(text), 300)
             from gerber_compressor.target_format import validate_target_file
-            validate_target_file(str(out), "custom")
+            validate_target_file(str(out), "x1")
 
     def test_full_circle_arc_region_is_not_dropped(self):
         builder = ContourBuilder((500000, 0))
@@ -138,10 +138,10 @@ class TeardropGeometryTests(unittest.TestCase):
             self.assertEqual(result.stats.regions, 1)
             self.assertEqual(result.stats.contours, 1)
             self.assertIn("G36*", out_text)
-            self.assertGreaterEqual(out_text.count("G03X") + out_text.count("G02X"), 1)
+            self.assertGreaterEqual(out_text.count("G03") + out_text.count("G02"), 1)
             self.assertIn("G37*", out_text)
             from gerber_compressor.target_format import validate_target_file
-            validate_target_file(str(out), "custom")
+            validate_target_file(str(out), "x1")
 
     def test_write_merged_stroke_never_drops_pad_when_apertures_exhausted(self):
         import io
@@ -341,9 +341,12 @@ class AuditMiscTests(unittest.TestCase):
             out = d / "foo.gbr"
             result = _engine(source, out).run()
             self.assertEqual(source.read_bytes(), original)
-            self.assertNotEqual(Path(result.converted_path).resolve(),
-                                source.resolve())
-            self.assertTrue(Path(result.converted_path).exists())
+            self.assertEqual(result.converted_path, "")
+            self.assertTrue(out.exists())
+            self.assertEqual(
+                sorted(p.name for p in d.iterdir()),
+                ["foo.gbr", "foo_converted.gbr"],
+            )
 
     def test_fit_axis_rectangle_rejects_bowtie_and_tiny_polygon_survives(self):
         bow = [(0, 0), (100, 100), (100, 0), (0, 100)]
@@ -368,11 +371,11 @@ class AuditMiscTests(unittest.TestCase):
             out = Path(td) / "g74_out.gbr"
             inp.write_text(text, encoding="ascii")
             _engine(inp, out).run()
-            out_text = out.read_bytes().decode("gbk", "replace")
-            # Output uses multi-quadrant G75 in the fixed FSLAX55 grid
-            # (source 4.6 -> target 5.5 divides coordinates by 10).
+            out_text = out.read_text("ascii")
+            # Output uses multi-quadrant G75 in the standard FSLAX46 grid.
             self.assertIn("G75*", out_text)
-            self.assertIn("G03X0Y1000I-1000J0D01*", out_text)
+            self.assertIn("G03*", out_text)
+            self.assertIn("X0Y10000I-10000J0D01*", out_text)
             self.assertNotIn("G74", out_text)
 
     def test_disk_wait_after_error_sleeps_and_terminates(self):
@@ -447,13 +450,12 @@ class AuditMiscTests(unittest.TestCase):
 
     def test_ui_filename_validation_and_paused_progress(self):
         from PyQt5.QtWidgets import QApplication
-        from gerber_compressor.ui import MainWindow, _filename_problem, _predicted_converted_path
+        from gerber_compressor.ui import MainWindow, _filename_problem
 
         self.assertTrue(_filename_problem("CON.gbr"))
         self.assertTrue(_filename_problem("bad:name.gbr"))
         self.assertTrue(_filename_problem("../x.gbr"))
         self.assertEqual(_filename_problem("good_layer.gbr"), "")
-        self.assertTrue(_predicted_converted_path("/tmp/a_compressed.gbr").endswith("a_converted.gbr"))
 
         app = QApplication.instance() or QApplication([])
         w = MainWindow()
@@ -493,10 +495,11 @@ class ConverterAndWriterAuditTests(unittest.TestCase):
             lib.write_gds(str(gds))
             out = d / "out.gbr"
             convert_to_gerber(str(gds), str(out))
-            first = out.read_bytes().decode("gbk", "replace").splitlines()[0]
-            self.assertTrue(first.startswith("G04 "))
-            self.assertTrue(first.endswith("*"))
-            self.assertNotIn("图纸", first)
+            text = out.read_text("ascii")
+            self.assertTrue(text.startswith("%FSLAX46Y46*%\n%MOMM*%\n"))
+            self.assertNotIn("图纸", text)
+            from gerber_compressor.target_format import validate_target_file
+            validate_target_file(str(out), "x1")
             # OASIS content stored under a .bin filename is detected by magic.
             oas_bin = d / "hidden.bin"
             lib.write_oas(str(oas_bin))
@@ -635,14 +638,6 @@ class UIAuditTests(unittest.TestCase):
                 # Case-insensitive duplicate names are rejected.
                 e0.setText("Layer.gbr")
                 e1.setText("layer.gbr")
-                with mock.patch.object(QMessageBox, "critical") as crit:
-                    self.assertIsNone(w._collect_gds_jobs(Options(), str(inp)))
-                    self.assertTrue(crit.called)
-                # A layer output colliding with another layer's derived
-                # _converted.gbr path is rejected in per-layer mode.
-                w.chk_multi_layer.setChecked(False)
-                e0.setText("board_compressed.gbr")
-                e1.setText("board_converted.gbr")
                 with mock.patch.object(QMessageBox, "critical") as crit:
                     self.assertIsNone(w._collect_gds_jobs(Options(), str(inp)))
                     self.assertTrue(crit.called)

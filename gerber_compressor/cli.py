@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import multiprocessing as mp
 import os
+import signal
 import sys
 import time
 import traceback
@@ -12,31 +13,35 @@ from .engine import CompressionEngine, EngineCancelled
 from .hardware import detect_hardware
 from .inputs import is_gds_input
 from .model import Options, format_duration
+from .platform_utils import configure_stdio_utf8, prepare_multiprocessing_env
 from .runlog import RunLog
 
 
-def _default_output(path: str) -> str:
+def _default_output(path: str, *, no_compress: bool = False) -> str:
     root, ext = os.path.splitext(path)
+    suffix = "_uncompressed" if no_compress else "_compressed"
     if is_gds_input(path):
-        return root + "_compressed.gbr"
-    return root + "_compressed" + (ext or ".gbr")
+        return root + suffix + ".gbr"
+    return root + suffix + (ext or ".gbr")
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gerberslim",
-        description="超大 Gerber (RS-274X/X2) 流式几何压缩器",
+        description="超大 Gerber (X1/X2/X3) 流式几何压缩器（单层标准格式）",
     )
-    p.add_argument("input", nargs="?", help="输入 Gerber 文件")
-    p.add_argument("-o", "--output", help="输出文件（默认加 _compressed）")
-    p.add_argument("--tolerance-um", type=float, default=0.5,
-                   help="最大几何偏差，单位 µm（默认 0.5）")
+    p.add_argument("input", nargs="?", help="输入 Gerber / GDS / OAS 文件")
+    p.add_argument("-o", "--output", help="输出文件（默认加 _compressed / _uncompressed）")
+    p.add_argument("--tolerance-um", type=float, default=0.2,
+                   help="最大几何偏差，单位 µm（默认 0.2）")
     p.add_argument("--workers", type=int, default=0,
                    help="并行进程数，0=自动（上限 61，兼容 Windows 进程池）")
     p.add_argument("--memory-gb", type=float, default=0.0,
                    help="内存预算 GB，0=自动")
     p.add_argument("--chunk-mb", type=int, default=0,
                    help="分块大小 MB，0=自动")
+    p.add_argument("--no-compress", action="store_true",
+                   help="不压缩模式：跳过几何压缩，仅输出压缩前的标准 Gerber 图纸")
     p.add_argument("--no-lines", action="store_true", help="关闭折线简化")
     p.add_argument("--no-arcs", action="store_true", help="关闭圆弧拟合")
     p.add_argument("--no-circles", action="store_true", help="关闭圆识别")
@@ -47,20 +52,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-contour-points", type=int, default=4_000_000)
     p.add_argument("--fill-closed-paths", action="store_true",
                    help="兼容旧行为：把闭合 D01 轮廓推断填充为区域")
-    p.add_argument("--gds-layers", default="",
-                   help="GDS/OAS 只转换指定层，例如 2 或 1,2,3；默认全部")
+    p.add_argument("--gds-layers", "--gds-layer", dest="gds_layers", default="",
+                   help="GDS/OAS 要转换的单个层号（一张图纸只能有一层图形）")
     p.add_argument("--format", "--gerber-version", dest="output_format",
-                   default="custom",
-                   choices=("custom", "x1", "x2", "x3"),
-                   help="输出 Gerber 版本格式：custom(默认 自定义RS-274X) / x1 / x2 / x3")
-    p.add_argument("--package-safe", action="store_true",
-                   help="严格封装安全：整包复合宏/整包 G36（默认关闭，优先压缩率）")
-    p.add_argument("--macro-safe", action="store_true",
-                   help="封装图纸禁用逐图形宏（可能降低部分矩形类图纸压缩率）")
-    p.add_argument("--no-package-group", action="store_true",
-                   help="关闭重复封装整包宏分组")
-    p.add_argument("--v23-exact", action="store_true",
-                   help="完全使用 V23 逻辑，允许逐图形宏化且关闭整包宏分组")
+                   default="x1",
+                   choices=("x1", "x2", "x3"),
+                   help="输出标准 Gerber 版本格式：x1(默认 Gerber X1) / x2 / x3")
     p.add_argument("--compat", action="store_true",
                    help="兼容模式：逐语句跟踪状态，速度较慢但覆盖更多非标准文件")
     p.add_argument("--force", action="store_true", help="覆盖已有输出")
@@ -76,6 +73,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--result", "--result-file", "--result-json",
                    dest="result_file", default=None,
                    help="无窗口模式结果 JSON 输出路径")
+    p.add_argument("--cancel-file", default=None,
+                   help="无窗口模式协同取消标记文件路径")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
@@ -83,6 +82,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     mp.freeze_support()
+    prepare_multiprocessing_env(force_single_thread=False)
+    configure_stdio_utf8()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     # Intercept headless invocations (--no-window/--headless/--config,
     # PLP_WF_HEADLESS / GERBERSLIM_HEADLESS env, or JSON headless=true)
@@ -99,7 +100,9 @@ def main(argv=None) -> int:
     if not os.path.isfile(inp):
         print(f"输入文件不存在: {inp}", file=sys.stderr)
         return 2
-    out = os.path.abspath(args.output or _default_output(inp))
+    out = os.path.abspath(
+        args.output or _default_output(inp, no_compress=bool(args.no_compress))
+    )
     if os.path.exists(out) and not args.force:
         print(f"输出文件已存在（使用 --force 覆盖）: {out}", file=sys.stderr)
         return 2
@@ -118,10 +121,9 @@ def main(argv=None) -> int:
         fill_closed_paths=bool(args.fill_closed_paths),
         gds_layers=args.gds_layers,
         output_format=args.output_format,
+        no_compress=bool(args.no_compress),
         fast_mode=not args.compat,
-        package_safe=bool(args.package_safe),
-        package_group=not bool(args.no_package_group or args.v23_exact),
-        macro_safe=bool(args.macro_safe) and not bool(args.v23_exact),
+        overwrite=bool(args.force),
     )
     try:
         options.validate()
@@ -131,11 +133,6 @@ def main(argv=None) -> int:
 
     hw = detect_hardware()
     protected_log = [inp, out]
-    root_out, ext_out = os.path.splitext(out)
-    protected_log.extend([
-        root_out + "_converted.gbr",
-        root_out + "_source" + (ext_out or ".gbr"),
-    ])
     runlog = RunLog(args.log, protected_paths=protected_log)
     if args.log:
         runlog.update_protected([inp, out])
@@ -184,6 +181,19 @@ def main(argv=None) -> int:
         log(f"输入 {inp}")
         log(f"输出 {out}")
     engine = CompressionEngine(inp, out, options, hw, progress, log)
+    old_sigterm = None
+    sigterm = getattr(signal, "SIGTERM", None)
+    if sigterm is not None:
+        def _on_sigterm(_signum, _frame):
+            try:
+                engine._cancel.set()
+            except Exception:
+                pass
+            raise KeyboardInterrupt
+        try:
+            old_sigterm = signal.signal(sigterm, _on_sigterm)
+        except Exception:
+            old_sigterm = None
     try:
         result = engine.run()
     except EngineCancelled:
@@ -192,7 +202,7 @@ def main(argv=None) -> int:
         return 130
     except KeyboardInterrupt:
         engine.cancel()
-        runlog.status("已取消", "键盘中断")
+        runlog.status("已取消", "收到中断/终止信号")
         print("\n已取消", file=sys.stderr)
         return 130
     except Exception as exc:
@@ -212,6 +222,12 @@ def main(argv=None) -> int:
             except Exception:
                 pass
         return 1
+    finally:
+        if sigterm is not None and old_sigterm is not None:
+            try:
+                signal.signal(sigterm, old_sigterm)
+            except Exception:
+                pass
     runlog.status(
         "完成",
         f"{out} · {result.output_size} bytes",

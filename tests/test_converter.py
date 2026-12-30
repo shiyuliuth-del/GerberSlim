@@ -119,14 +119,14 @@ class ConverterTests(unittest.TestCase):
             convert_to_gerber(str(gds), str(gbr), layers={99})
         self.assertFalse(gbr.exists())
 
-    def test_multiple_top_cells_are_all_converted(self):
+    def test_multiple_top_cells_on_same_layer_are_all_converted(self):
         child = gdstk.Cell("CHILD")
         child.add(gdstk.rectangle((0, 0), (1, 1), layer=1))
         top1 = gdstk.Cell("TOP1")
         top1.add(gdstk.Reference(child))
         top1.add(gdstk.Reference(child, origin=(10, 0), magnification=2))
         top2 = gdstk.Cell("TOP2")
-        top2.add(gdstk.rectangle((0, 0), (2, 3), layer=2))
+        top2.add(gdstk.rectangle((0, 0), (2, 3), layer=1))
         lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
         lib.add(child, top1, top2)
         gds = self.dir / "multi_top.gds"
@@ -136,6 +136,27 @@ class ConverterTests(unittest.TestCase):
         info = convert_to_gerber(str(gds), str(gbr))
         self.assertEqual(info["polygons"], 3)
         self.assertEqual(gbr.read_text("ascii").count("G36*"), 3)
+
+    def test_multi_layer_gds_is_rejected_for_single_drawing(self):
+        cell = gdstk.Cell("TOP")
+        cell.add(gdstk.rectangle((0, 0), (1, 1), layer=1))
+        cell.add(gdstk.rectangle((2, 0), (3, 1), layer=2))
+        lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
+        lib.add(cell)
+        gds = self.dir / "two_layers.gds"
+        gbr = self.dir / "two_layers.gbr"
+        lib.write_gds(str(gds))
+
+        with self.assertRaises(ConversionError):
+            convert_to_gerber(str(gds), str(gbr))
+        self.assertFalse(gbr.exists())
+        with self.assertRaises(ConversionError):
+            convert_to_gerber(str(gds), str(gbr), layers={1, 2})
+        self.assertFalse(gbr.exists())
+        # Selecting a single layer succeeds.
+        info = convert_to_gerber(str(gds), str(gbr), layers={2})
+        self.assertEqual(info["polygons"], 1)
+        self.assertTrue(gbr.exists())
 
     def test_conversion_cancel_removes_partial_temp_file(self):
         from gerber_compressor.converter import ConversionCancelled
@@ -166,10 +187,11 @@ class ConverterTests(unittest.TestCase):
         self.assertFalse(gbr.exists())
         self.assertFalse(Path(str(gbr) + ".tmp").exists())
 
-    def test_engine_converts_gds_and_keeps_both_files(self):
+    def test_engine_converts_gds_without_keeping_precompression_file(self):
         from gerber_compressor.engine import CompressionEngine
         from gerber_compressor.hardware import detect_hardware
         from gerber_compressor.model import Options
+        from gerber_compressor.target_format import validate_target_file
 
         cell = gdstk.Cell("TOP")
         for i in range(4):
@@ -182,16 +204,19 @@ class ConverterTests(unittest.TestCase):
         out = self.dir / "auto_compressed.gbr"
         result = CompressionEngine(
             str(gds), str(out),
-            Options(workers=2, chunk_size_mb=1, tolerance_um=0.5),
+            Options(workers=2, chunk_size_mb=1, tolerance_um=0.2),
             detect_hardware(),
         ).run()
 
         self.assertTrue(out.exists())
-        self.assertTrue(Path(result.converted_path).exists())
+        self.assertEqual(result.converted_path, "")
         self.assertEqual(result.source_path, str(gds.absolute()))
         self.assertGreater(result.source_size, 0)
-        self.assertTrue(result.converted_path.endswith("_converted.gbr"))
-        self.assertIn("G36*", Path(result.converted_path).read_text("ascii"))
+        self.assertEqual(
+            sorted(p.name for p in self.dir.iterdir()),
+            ["auto.gds", "auto_compressed.gbr"],
+        )
+        validate_target_file(str(out), "x1")
 
     def test_transient_memory_error_during_read_retries_and_succeeds(self):
         from unittest import mock
@@ -254,7 +279,7 @@ class ConverterTests(unittest.TestCase):
             ).run()
         self.assertEqual(calls[0], 2)
         self.assertTrue(out.exists())
-        self.assertTrue(result.converted_path)
+        self.assertEqual(result.converted_path, "")
         self.assertTrue(any("转换阶段资源不足" in line for line in logs))
         conv.clear_library_cache()
 

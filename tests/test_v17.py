@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import tempfile
 import time
 import unittest
@@ -17,7 +16,7 @@ from gerber_compressor.autoconfig import (
 from gerber_compressor.engine import CompressionEngine
 from gerber_compressor.hardware import detect_hardware
 from gerber_compressor.model import Options
-from gerber_compressor.target_format import rewrite_gerber, validate_target_file
+from gerber_compressor.target_format import validate_target_file
 
 try:
     from PyQt5.QtWidgets import QApplication
@@ -52,15 +51,12 @@ class AutoConfigParserTests(unittest.TestCase):
 
     def test_find_config_candidates_and_defaults(self):
         self.assertIsNone(find_startup_config(str(self.dir)))
-        # arbitrary single JSON is accepted as a fallback
         arbitrary = self.dir / "my_job.json"
         arbitrary.write_text("{}", encoding="utf-8")
         self.assertEqual(find_startup_config(str(self.dir)), str(arbitrary))
-        # preferred filename wins if multiple exist
         preferred = self.dir / "GerberSlim.json"
         preferred.write_text("{}", encoding="utf-8")
         self.assertEqual(find_startup_config(str(self.dir)), str(preferred))
-        # unrelated second JSON still preferred known file
         (self.dir / "another.json").write_text("{}", encoding="utf-8")
         self.assertEqual(find_startup_config(str(self.dir)), str(preferred))
 
@@ -114,29 +110,32 @@ class AutoConfigParserTests(unittest.TestCase):
         self.assertEqual(o.output_format, "x2")
         self.assertFalse(o.fast_mode)
         self.assertEqual(o.max_contour_points, 12345)
-        self.assertEqual(o.gds_layers, "2,3")
+        # Multiple selected layers are stored in cfg.layers for separate single-layer jobs.
+        self.assertEqual(o.gds_layers, "")
 
     def test_parse_aliases_and_invalid_files(self):
         cfg_path = self.dir / "config.json"
         cfg_path.write_text(json.dumps({
             "input_file": "drawing.gbr",
             "fol": "drawing.gbr",  # ignored unknown key
-            "format": "自定义RS-274X",
+            "format": "Gerber X1",
             "tolerance": "0.4",
             "no_lines": True,
             "compat": True,
+            "no_compress": True,
             "gds_layers": "4, 5",
             "layers": "4 5",
             "auto_run": False,
             "force": True,
         }), encoding="utf-8")
         cfg = load_startup_config(str(cfg_path))
-        self.assertEqual(cfg.options.output_format, "custom")
+        self.assertEqual(cfg.options.output_format, "x1")
         self.assertAlmostEqual(cfg.options.tolerance_um, 0.4)
         self.assertFalse(cfg.options.simplify_lines)
         self.assertFalse(cfg.options.fast_mode)
+        self.assertTrue(cfg.options.no_compress)
         self.assertEqual(cfg.layers, [4, 5])
-        self.assertEqual(cfg.options.gds_layers, "4,5")
+        self.assertEqual(cfg.options.gds_layers, "")
         self.assertFalse(cfg.auto_start)
         self.assertTrue(cfg.overwrite)
 
@@ -155,37 +154,21 @@ class AutoConfigParserTests(unittest.TestCase):
         }), encoding="utf-8")
         with self.assertRaises(AutoConfigError):
             load_startup_config(str(bad))
+        # Custom RS-274X and multi-layer Gerber are rejected.
+        bad.write_text(json.dumps({
+            "input": "drawing.gbr", "format": "自定义RS-274X"
+        }), encoding="utf-8")
+        with self.assertRaises(AutoConfigError):
+            load_startup_config(str(bad))
+        bad.write_text(json.dumps({
+            "input": "drawing.gbr", "multi_layer": True
+        }), encoding="utf-8")
+        with self.assertRaises(AutoConfigError):
+            load_startup_config(str(bad))
 
 
-class CircleFlashAndScaledRegionTests(unittest.TestCase):
-    def test_scaled_fslax46_region_uses_fast_region_path(self):
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            inp = d / "in.gbr"
-            out = d / "out.gbr"
-            # FSLAX46 MM -> FSLAX55 target: 1 mm = 1,000,000 source units
-            # becomes 100,000 target units.
-            inp.write_text(
-                "%FSLAX46Y46*%\r\n%MOMM*%\r\n%LPD*%\r\n"
-                "%ADD10C,0.1*%\r\nG75*\r\n%LNFL1*%\r\n%LPD*%\r\n"
-                "G36*\r\nG01X1000000Y0D02*\r\n"
-                "X2000000Y0D01*\r\n"
-                "G03X2100000Y100000I0J100000D01*\r\n"
-                "G01X2100000Y200000D01*\r\n"
-                "X1000000Y200000D01*\r\n"
-                "X1000000Y0D01*\r\nG37*\r\n"
-                "M02*\r\n",
-                encoding="ascii",
-            )
-            rewrite_gerber(str(inp), str(out), "custom")
-            validate_target_file(str(out), "custom")
-            text = out.read_bytes().decode("gbk")
-            self.assertIn("G36*\r\nG01X100000Y0D02*", text)
-            self.assertIn("X200000Y0D01*", text)
-            self.assertIn("G03X210000Y10000I0J10000D01*", text)
-            self.assertNotIn("G01*\r\n", text)
-
-    def test_custom_circle_flash_native_c_aperture(self):
+class StandardCircleFlashV17Tests(unittest.TestCase):
+    def test_circle_flash_native_c_aperture_in_standard_x1(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             inp = d / "circles.gbr"
@@ -200,118 +183,22 @@ class CircleFlashAndScaledRegionTests(unittest.TestCase):
             for k in range(3):
                 dx = k * 1500000
                 lines += ["G36*", f"X{pts[0][0] + dx}Y{pts[0][1]}D02*"]
-                lines += [
-                    f"X{x + dx}Y{y}D01*" for x, y in pts[1:]
-                ]
+                lines += [f"X{x + dx}Y{y}D01*" for x, y in pts[1:]]
                 lines += [f"X{pts[0][0] + dx}Y{pts[0][1]}D01*", "G37*"]
             lines.append("M02*")
             inp.write_text("\n".join(lines) + "\n", encoding="ascii")
             eng = CompressionEngine(
                 str(inp), str(out),
                 Options(workers=1, chunk_size_mb=1, tolerance_um=1.0,
-                        output_format="custom"),
+                        output_format="x1"),
                 detect_hardware(),
             )
             result = eng.run()
-            validate_target_file(str(out), "custom")
-            text = out.read_bytes().decode("gbk")
+            validate_target_file(str(out), "x1")
+            text = out.read_text("ascii")
             self.assertIn("D03*", text)
             self.assertNotIn("G36*", text)
             self.assertEqual(result.stats.circles, 3)
-
-
-class CustomAccelerationV17Tests(unittest.TestCase):
-    def test_more_than_32_rectangle_sizes_all_lower_to_macros(self):
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            inp = d / "many_rects.gbr"
-            out = d / "out.gbr"
-            lines = [
-                "%FSLAX46Y46*%", "%MOMM*%", "%LPD*%", "G75*", "G01*",
-            ]
-            for i in range(40):
-                w = 100000 + i * 10000
-                h = 50000 + i * 5000
-                for k in range(3):
-                    x = (i * 3 + k) * 250000
-                    lines += [
-                        "G36*", f"X{x}Y0D02*",
-                        f"X{x + w}Y0D01*", f"X{x + w}Y{h}D01*",
-                        f"X{x}Y{h}D01*", f"X{x}Y0D01*", "G37*",
-                    ]
-            lines.append("M02*")
-            inp.write_text("\n".join(lines) + "\n", encoding="ascii")
-            rewrite_gerber(str(inp), str(out), "custom", tolerance_um=0.5)
-            validate_target_file(str(out), "custom")
-            text = out.read_bytes().decode("gbk")
-            self.assertEqual(text.count("%AMMACRO"), 40)
-            self.assertEqual(text.count("D03*"), 120)
-            self.assertEqual(text.count("G36*"), 0)
-
-    def test_rpo_flashes_macroized_once_and_duplicates_aliased(self):
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            inp = d / "rpo.gbr"
-            out = d / "out.gbr"
-            lines = [
-                "%FSLAX46Y46*%", "%MOMM*%", "%LPD*%",
-                "%ADD10R,0.2X0.1*%", "%ADD20R,0.2X0.1*%",
-                "%ADD11P,0.3X6X30*%", "%ADD12O,0.4X0.2*%",
-                "%ADD13C,0.5*%", "G75*", "G01*",
-            ]
-            for k in range(20):
-                x = k * 1000000
-                lines += [
-                    "D10*", f"X{x}Y0D03*",
-                    "D20*", f"X{x}Y200000D03*",
-                    "D11*", f"X{x}Y400000D03*",
-                    "D12*", f"X{x}Y600000D03*",
-                    "D13*", f"X{x}Y800000D03*",
-                ]
-            lines.append("M02*")
-            inp.write_text("\n".join(lines) + "\n", encoding="ascii")
-            rewrite_gerber(str(inp), str(out), "custom", tolerance_um=0.5)
-            validate_target_file(str(out), "custom")
-            text = out.read_bytes().decode("gbk")
-            # R (duplicated D10/D20), P and O each define one macro; C stays C.
-            self.assertEqual(text.count("%AMMACRO"), 3)
-            self.assertEqual(text.count("D03*"), 100)
-            self.assertNotIn("%ADDR", text)
-            self.assertNotIn("%ADDO", text)
-            self.assertNotIn("%ADDP", text)
-            # Both D10 and D20 flashes were remapped to the canonical macro.
-            self.assertTrue(text.count("D10") >= 1 or text.count("D20") >= 1)
-            self.assertIn("%ADD13C,.500000*%", text)
-
-            # tolerance=0: O stays true-arc region while R/P remain macros.
-            out0 = d / "out0.gbr"
-            rewrite_gerber(str(inp), str(out0), "custom", tolerance_um=0.0)
-            validate_target_file(str(out0), "custom")
-            text0 = out0.read_bytes().decode("gbk")
-            self.assertEqual(text0.count("%AMMACRO"), 2)
-            self.assertEqual(text0.count("G36*"), 20)
-            self.assertEqual(text0.count("D03*"), 80)
-
-    def test_tiny_arc_collapse_in_scaled_fast_region(self):
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            inp = d / "tiny_arc.gbr"
-            out = d / "out.gbr"
-            # FS46 -> FS55 divides by 10; endpoint differs by 4 source units
-            # but rounds to the same target point => must be dropped, not a
-            # spurious 360-degree circle.
-            inp.write_text(
-                "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\n%ADD10C,0.1*%\n"
-                "G75*\nG01*\nG36*\nG01X1000000Y0D02*\n"
-                "X1500000Y0D01*\nG03X1500004Y0I2J0D01*\n"
-                "X2000000Y500000D01*\nX1000000Y0D01*\nG37*\nM02*\n",
-                encoding="ascii",
-            )
-            rewrite_gerber(str(inp), str(out), "custom", tolerance_um=0.5)
-            validate_target_file(str(out), "custom")
-            text = out.read_bytes().decode("gbk")
-            self.assertIn("G36*", text)
-            self.assertNotIn("G03X", text)
 
 
 @unittest.skipIf(QApplication is None, "PyQt5 not available")
@@ -411,7 +298,7 @@ class StartupConfigUITests(unittest.TestCase):
                 "input": "tiny.gds",
                 "layers": [2],
                 "layer_outputs": {"2": "layer2_out.gbr"},
-                "output_format": "custom",
+                "output_format": "x1",
                 "workers": 1,
                 "chunk_size_mb": 1,
                 "auto_start": True,
@@ -429,8 +316,8 @@ class StartupConfigUITests(unittest.TestCase):
                 self.assertTrue(w._auto_started)
                 self.assertTrue(target.exists(), "GDS auto layer output missing")
                 self.assertFalse((d / "tiny_L1.gbr").exists())
-                validate_target_file(str(target), "custom")
-                # layer table reflects the JSON selection
+                self.assertFalse((d / "layer2_out_converted.gbr").exists())
+                validate_target_file(str(target), "x1")
                 checked = [
                     int(w.gds_table.item(r, 1).text())
                     for r in range(w.gds_table.rowCount())

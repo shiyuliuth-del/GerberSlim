@@ -1,8 +1,8 @@
 """Output Gerber format profiles.
 
-Each profile describes the exact syntax/encoding family emitted by the target
-formatter.  The default profile is the customer-specific RS-274X variant
-documented in ``自定义RS-274X_Gerber格式规范.md``.
+Only standard Gerber formats (X1, X2, X3) are supported; Gerber X1 is the
+default.  Each profile describes the exact syntax/encoding family emitted by
+the target formatter.
 """
 from __future__ import annotations
 
@@ -32,41 +32,9 @@ class OutputProfile:
         return self.version_display
 
 
-CUSTOM = OutputProfile(
-    id="custom",
-    label="自定义RS-274X（默认）",
-    short_label="自定义RS-274X",
-    encoding="gbk",
-    newline="\r\n",
-    coord_decimals=5,
-    allow_attributes=False,
-    allow_transforms=False,
-    allow_comments=False,
-    allow_clear_polarity=False,
-    combined_region_g=True,
-    g54_prefix=True,
-    explicit_xy=True,
-    # Standard aperture flashes are recognized during compression; the target
-    # formatter emits C flashes natively and lowers R/P/O definitions once to
-    # Primitive-4 %AM macros (or true-arc G36 regions when tolerance is zero).
-    # Single-stroke capsule recovery is enabled: the target formatter expands
-    # each D01 capsule into a compact 4-segment G36 region.  Merged-stroke
-    # recovery stays disabled because multi-segment D01 paths would be
-    # re-expanded into many overlapping G36 regions.
-    disabled_options=("recover_merged_strokes",),
-    version_display=(
-        "自定义RS-274X（GBK/CRLF，FSLAX55Y55 MOMM，"
-        "8 项硬约束与样板语句规范校验通过）"
-    ),
-    description=(
-        "自定义 RS-274X：GBK/CRLF、合并头、FSLAX55Y55 公制、"
-        "区域合并 G 码块、G54D 前缀、无 G04/X2 属性、零尺寸占位光圈"
-    ),
-)
-
 X1 = OutputProfile(
     id="x1",
-    label="Gerber X1（RS-274X Extended，无属性）",
+    label="Gerber X1（默认，RS-274X Extended，无属性）",
     short_label="Gerber X1",
     encoding="ascii",
     newline="\n",
@@ -140,19 +108,31 @@ X3 = OutputProfile(
 )
 
 PROFILES: dict[str, OutputProfile] = {
-    CUSTOM.id: CUSTOM,
     X1.id: X1,
     X2.id: X2,
     X3.id: X3,
 }
-PROFILE_ORDER = (CUSTOM.id, X1.id, X2.id, X3.id)
-DEFAULT_PROFILE_ID = CUSTOM.id
+PROFILE_ORDER = (X1.id, X2.id, X3.id)
+DEFAULT_PROFILE_ID = X1.id
+
+_REMOVED_CUSTOM_KEYS = {
+    "custom",
+    "custom_rs274x",
+    "自定义",
+    "自定义rs-274x",
+    "自定义rs-274x（默认）",
+    "自定义rs274x",
+}
 
 
 def get_profile(profile_id: str | None) -> OutputProfile:
     key = (profile_id or DEFAULT_PROFILE_ID).strip().lower()
     if key in PROFILES:
         return PROFILES[key]
-    if key in ("custom_rs274x", "自定义rs-274x", "自定义rs274x"):
-        return CUSTOM
-    raise ValueError(f"未知的输出 Gerber 版本格式: {profile_id!r}")
+    if key in _REMOVED_CUSTOM_KEYS:
+        raise ValueError(
+            "已取消自定义RS-274X模式，仅支持标准 Gerber 格式（x1 / x2 / x3）"
+        )
+    raise ValueError(
+        f"未知的输出 Gerber 版本格式: {profile_id!r}（仅支持标准 Gerber：x1 / x2 / x3）"
+    )

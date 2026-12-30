@@ -3,16 +3,20 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from gerber_compressor import __version__
 from gerber_compressor.engine import CompressionEngine
 from gerber_compressor.hardware import detect_hardware
 from gerber_compressor.model import Options
-from gerber_compressor.profiles import CUSTOM, PROFILES, get_profile
+from gerber_compressor.profiles import (
+    DEFAULT_PROFILE_ID,
+    PROFILE_ORDER,
+    PROFILES,
+    X1,
+    get_profile,
+)
 from gerber_compressor.target_format import (
     TargetFormatError,
-    _fmt_ad_custom,
     validate_target_file,
 )
 from gerber_compressor.ui import MainWindow
@@ -25,52 +29,14 @@ except Exception:  # pragma: no cover
 
 HEAD = "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n"
 
-CUSTOM_SAMPLE = """%FSLAX55Y55*MOMM*%
-%IR0*IPPOS*OFA0.00000B0.00000*MIA0B0*SFA1.00000B1.00000*%
-%AMMACRO11*
-4,1,4,-0.100000,-0.050000,0.100000,-0.050000,0.100000,0.050000,-0.100000,0.050000,-0.100000,-0.050000,0*
-%
-%AMMACRO12*
-4,1,4,-0.099998,-0.050004,0.100002,-0.049996,0.099998,0.050004,-0.100002,0.049996,-0.099998,-0.050004,0*
-%
-%ADD10C,.600000*%
-%ADD11MACRO11*%
-%ADD12MACRO12*%
-%ADD15C,0.000000*%
-G75*
-%LNFL1*%
-%LPD*%
-G36*
-G01X1000000Y1000000D02*
-X1020000Y1000000D01*
-G03X1025000Y1005000I0J5000D01*
-G01X1025000Y1015000D01*
-X1000000Y1015000D01*
-X1000000Y1000000D01*
-G37*
-G54D11*
-X500000Y500000D03*
-X500000Y750000D03*
-G54D12*
-X-500000Y500000D03*
-%LN玻璃MARK*%
-%LPD*%
-G54D10*
-X-24695000Y24053000D03*
-X24695000Y24053000D03*
-X24695000Y-24053000D03*
-X-24695000Y-24053000D03*
-M02*
-"""
 
-
-def _engine(inp: Path, out: Path, profile: str, **kw):
+def _engine(inp: Path, out: Path, profile: str = "x1", **kw):
     return CompressionEngine(
         str(inp), str(out),
         Options(
             workers=kw.pop("workers", 1),
             chunk_size_mb=kw.pop("chunk_size_mb", 1),
-            tolerance_um=kw.pop("tolerance_um", 0.5),
+            tolerance_um=kw.pop("tolerance_um", 0.2),
             output_format=profile,
             **kw,
         ),
@@ -78,11 +44,22 @@ def _engine(inp: Path, out: Path, profile: str, **kw):
     )
 
 
-class CustomFormatTests(unittest.TestCase):
-    def test_default_profile_is_custom_and_display_reports_it(self):
-        self.assertEqual(CUSTOM.id, "custom")
-        self.assertEqual(get_profile(None).id, "custom")
-        self.assertIn("自定义RS-274X", CUSTOM.label)
+class StandardProfileDefaultsTests(unittest.TestCase):
+    def test_default_profile_is_x1_and_custom_is_removed(self):
+        self.assertEqual(DEFAULT_PROFILE_ID, "x1")
+        self.assertEqual(PROFILE_ORDER, ("x1", "x2", "x3"))
+        self.assertEqual(tuple(PROFILES.keys()), ("x1", "x2", "x3"))
+        self.assertEqual(get_profile(None).id, "x1")
+        self.assertEqual(get_profile("").id, "x1")
+        self.assertIn("Gerber X1", X1.label)
+        for bad in ("custom", "custom_rs274x", "自定义", "自定义RS-274X", "rs274x_custom"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    get_profile(bad)
+        opts = Options()
+        self.assertEqual(opts.output_format, "x1")
+        self.assertAlmostEqual(opts.tolerance_um, 0.2)
+        self.assertFalse(opts.no_compress)
         with tempfile.TemporaryDirectory() as td:
             inp = Path(td) / "a.gbr"
             out = Path(td) / "b.gbr"
@@ -90,179 +67,10 @@ class CustomFormatTests(unittest.TestCase):
                 HEAD + "%ADD10C,0.5*%\nD10*\nX0Y0D03*\nM02*\n",
                 encoding="ascii",
             )
-            result = _engine(inp, out, "custom").run()
-            self.assertIn("自定义RS-274X", result.gerber_version)
-
-    def test_custom_minimal_sample_roundtrip_and_byte_rules(self):
-        with tempfile.TemporaryDirectory() as td:
-            inp = Path(td) / "sample.gbr"
-            out = Path(td) / "out.gbr"
-            inp.write_bytes(CUSTOM_SAMPLE.replace("\n", "\r\n").encode("gbk"))
-            _engine(inp, out, "custom").run()
-            data = out.read_bytes()
-            self.assertFalse(data.startswith(b"\xef\xbb\xbf"))
-            self.assertTrue(data.endswith(b"M02*\r\n"))
-            self.assertNotIn(b"\r\n\r\n", data)
-            self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
-            gbk_line = "%LN玻璃MARK*%\r\n".encode("gbk")
-            self.assertIn(gbk_line + b"%LPD*%\r\n", data)
-            text = data.decode("gbk")
-            self.assertTrue(text.startswith("%FSLAX55Y55*MOMM*%\r\n"))
-            self.assertIn(
-                "%IR0*IPPOS*OFA0.00000B0.00000*MIA0B0*SFA1.00000B1.00000*%\r\n",
-                text,
-            )
-            self.assertNotIn("G04", text)
-            self.assertNotIn("%TF", text)
-            self.assertNotIn("%TA", text)
-            self.assertNotIn("%TO", text)
-            self.assertNotIn("%TD", text)
-            self.assertNotIn("%LPC", text)
-            self.assertNotIn("%LR", text)
-            self.assertIn("%ADD15C,0.000000*%", text)
-            info = validate_target_file(str(out), "custom")
-            self.assertIn("自定义RS-274X", info.display())
-
-    def test_custom_repeated_rectangles_lowered_to_macros(self):
-        lines = [HEAD.rstrip(), "%ADD10C,0.1*%"]
-        for k in range(4):
-            x = k * 200000
-            lines += [
-                "G36*", f"X{x}Y0D02*", f"X{x + 100000}Y0D01*",
-                f"X{x + 100000}Y50000D01*", f"X{x}Y50000D01*",
-                f"X{x}Y0D01*", "G37*",
-            ]
-        lines.append("M02*")
-        with tempfile.TemporaryDirectory() as td:
-            inp = Path(td) / "r.gbr"
-            out = Path(td) / "o.gbr"
-            inp.write_text("\n".join(lines) + "\n", encoding="ascii")
-            result = _engine(inp, out, "custom").run()
-            text = out.read_bytes().decode("gbk")
-            self.assertIn("%AMMACRO", text)
-            self.assertEqual(text.count("D03*"), 4)
-            self.assertNotIn("%ADDR", text)
-            self.assertNotIn("%ADD11R", text)
-            validate_target_file(str(out), "custom")
-            self.assertLess(result.output_size, result.input_size)
-
-    def test_custom_outside_stroke_is_expanded_to_region(self):
-        text = (
-            HEAD + "%ADD10C,0.1*%\nD10*\nX0Y0D02*\nX1000000Y0D01*\nM02*\n"
-        )
-        with tempfile.TemporaryDirectory() as td:
-            inp = Path(td) / "s.gbr"
-            out = Path(td) / "o.gbr"
-            inp.write_text(text, encoding="ascii")
-            _engine(inp, out, "custom").run()
-            data = out.read_bytes().decode("gbk")
-            self.assertIn("G36*", data)
-            self.assertIn("G02X", data)
-            # Custom validator rejects any outside-region D01/D02 stroke.
-            validate_target_file(str(out), "custom")
-
-    def test_custom_utf8_layer_name_outputs_exact_gbk_bytes(self):
-        src = (
-            HEAD + "%ADD10C,0.5*%\nD10*\n"
-            "%LN玻璃MARK*%\n%LPD*%\nX0Y0D03*\nM02*\n"
-        ).encode("utf-8")
-        with tempfile.TemporaryDirectory() as td:
-            inp = Path(td) / "u.gbr"
-            out = Path(td) / "o.gbr"
-            inp.write_bytes(src)
-            _engine(inp, out, "custom").run()
-            data = out.read_bytes()
-            expected = b"%LN" + "玻璃MARK".encode("gbk") + b"*%\r\n"
-            self.assertIn(expected, data)
-
-    def test_custom_rejects_active_clear_polarity_and_accepts_dead_lpc(self):
-        active = (
-            HEAD + "%ADD10C,0.5*%\n%LPC*%\nD10*\nX0Y0D03*\n%LPD*%\nM02*\n"
-        )
-        with tempfile.TemporaryDirectory() as td:
-            inp = Path(td) / "c.gbr"
-            out = Path(td) / "o.gbr"
-            inp.write_text(active, encoding="ascii")
-            with self.assertRaises(ValueError) as ctx:
-                _engine(inp, out, "custom").run()
-            self.assertIn("LPC", str(ctx.exception))
-            dead = HEAD + "%ADD10C,0.5*%\n%LPC*%\n%LPD*%\nD10*\nX0Y0D03*\nM02*\n"
-            inp.write_text(dead, encoding="ascii")
-            _engine(inp, out, "custom").run()
-            validate_target_file(str(out), "custom")
-
-    def test_custom_rejects_holed_aperture_and_nonidentity_image_params(self):
-        cases = {
-            "hole": HEAD + "%ADD10C,0.5X0.2*%\nD10*\nX0Y0D03*\nM02*\n",
-            "ir": (
-                "%FSLAX46Y46*%\n%MOMM*%\n%IR90*%\n%ADD10C,0.5*%\n"
-                "G01*\nD10*\nX0Y0D03*\nM02*\n"
-            ),
-            "sf": (
-                "%FSLAX46Y46*%\n%MOMM*%\n%SFA2.0B2.0*%\n%ADD10C,0.5*%\n"
-                "G01*\nD10*\nX0Y0D03*\nM02*\n"
-            ),
-        }
-        for name, text in cases.items():
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
-                inp = Path(td) / "i.gbr"
-                out = Path(td) / "o.gbr"
-                inp.write_text(text, encoding="ascii")
-                with self.assertRaises(ValueError):
-                    _engine(inp, out, "custom").run()
-
-    def test_custom_validator_rejects_spec_violations(self):
-        base = (
-            "%FSLAX55Y55*MOMM*%\r\n"
-            "%IR0*IPPOS*OFA0.00000B0.00000*MIA0B0*SFA1.00000B1.00000*%\r\n"
-            "%ADD10C,.600000*%\r\n%ADD11C,0.000000*%\r\nG75*\r\n"
-            "%LNFL1*%\r\n%LPD*%\r\nG36*\r\nG01X0Y0D02*\r\n"
-            "X100000Y0D01*\r\nX100000Y100000D01*\r\nX0Y100000D01*\r\n"
-            "X0Y0D01*\r\nG37*\r\n%LN玻璃MARK*%\r\n%LPD*%\r\nM02*\r\n"
-        ).encode("gbk")
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "ok.gbr"
-            p.write_bytes(base)
-            validate_target_file(str(p), "custom")
-            mutations = {
-                "lf": base.replace(b"\r\n", b"\n"),
-                "bom": b"\xef\xbb\xbf" + base,
-                "blank": base.replace(b"G75*\r\n", b"G75*\r\n\r\n"),
-                "g04": base.replace(b"G75*", b"G04 note*\r\nG75*"),
-                "tf": base.replace(b"G75*", b"%TF.FileFunction,Copper,L1,Top*%\r\nG75*"),
-                "lpc": base.replace(b"%LPD*%", b"%LPC*%", 1),
-                "no_placeholder": base.replace(b"%ADD11C,0.000000*%\r\n", b""),
-                "bare_d": base.replace(
-                    b"G37*", b"G37*\r\nD10*\r\nX0Y0D03*\r\nG37*"
-                ),
-                "region_g01_after": base.replace(
-                    b"G36*\r\nG01X0Y0D02*", b"G36*\r\nG01*\r\nX0Y0D02*"
-                ),
-                "zero_line": base.replace(
-                    b"X100000Y0D01*\r\n", b"X0Y0D01*\r\n", 1
-                ),
-                "arc_radius": base.replace(
-                    b"X100000Y100000D01*",
-                    b"G03X100000Y100000I10000J0D01*",
-                ),
-                "macro_bad": base.replace(
-                    b"%ADD10C,.600000*%\r\n",
-                    b"%AMMACRO12*\r\n4,1,4,0.0,0,1,0,1,1,0,1,0,0,0*\r\n%\r\n"
-                    b"%ADD10C,.600000*%\r\n",
-                ),
-            }
-            for name, data in mutations.items():
-                with self.subTest(name=name):
-                    p.write_bytes(data)
-                    with self.assertRaises(TargetFormatError):
-                        validate_target_file(str(p), "custom")
-
-    def test_custom_formatting_edges(self):
-        self.assertEqual(_fmt_ad_custom(0.6), ".600000")
-        self.assertEqual(_fmt_ad_custom(0.9999999), "1.000000")
-        self.assertEqual(_fmt_ad_custom(0.0), "0.000000")
-        self.assertEqual(_fmt_ad_custom(4e-7), "0.000000")
-        self.assertEqual(_fmt_ad_custom(1.2), "1.200000")
+            result = _engine(inp, out, "x1").run()
+            self.assertIn("Gerber X1", result.gerber_version)
+            info = validate_target_file(str(out), "x1")
+            self.assertIn("Gerber X1", info.display())
 
 
 class ModernProfileTests(unittest.TestCase):
@@ -278,7 +86,6 @@ class ModernProfileTests(unittest.TestCase):
             inp.write_text(src, encoding="ascii")
             _engine(inp, out, "x1").run()
             data = out.read_bytes()
-            data.decode("ascii")
             text = data.decode("ascii")
             self.assertTrue(text.startswith("%FSLAX46Y46*%\n%MOMM*%\n"))
             for forbidden in ("%TF", "%TA", "%TO", "%TD", "G54", "G04", "LM", "LR", "LS"):
@@ -287,7 +94,10 @@ class ModernProfileTests(unittest.TestCase):
             validate_target_file(str(out), "x1")
             # Strict validator rejects injected X2 attrs / deprecated G54.
             bad = Path(td) / "bad.gbr"
-            bad.write_text(text.replace("%MOMM*%", "%MOMM*%\n%TF.Part,Single*%"), encoding="ascii")
+            bad.write_text(
+                text.replace("%MOMM*%", "%MOMM*%\n%TF.Part,Single*%"),
+                encoding="ascii",
+            )
             with self.assertRaises(ValueError):
                 validate_target_file(str(bad), "x1")
             bad.write_text(text.replace("G75*", "G54D10*\nG75*"), encoding="ascii")
@@ -383,7 +193,7 @@ class ModernProfileTests(unittest.TestCase):
             inp.write_text(src, encoding="ascii")
             _engine(inp, out, "x2").run()
             text = out.read_text("utf-8")
-            self.assertIn("G36*\nD02" if False else "G36*\nX0Y0D02*", text)
+            self.assertIn("G36*\nX0Y0D02*", text)
             validate_target_file(str(out), "x2")
             bad = Path(td) / "bad.gbr"
             bad.write_text(
@@ -407,22 +217,23 @@ class ModernProfileTests(unittest.TestCase):
             self.assertTrue(text.startswith("%FSLAX56Y56*%\n"))
             validate_target_file(str(out), "x2")
 
-    def test_custom_tiny_arc_collapse_does_not_become_full_circle(self):
+    def test_tiny_arc_collapse_does_not_become_full_circle(self):
         src = (
-            HEAD + "%ADD10C,0.1*%\nD10*\nG36*\nX0Y0D02*\n"
-            "X1000000Y0D01*\nG03X1000004Y0I-2J100000D01*\n"
+            "%FSLAX47Y47*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n"
+            "%ADD10C,0.1*%\nD10*\nG36*\nX0Y0D02*\n"
+            "X10000000Y0D01*\nG03X10000004Y0I-2J1000000D01*\n"
             "G01X0Y0D01*\nG37*\nM02*\n"
         )
         with tempfile.TemporaryDirectory() as td:
             inp = Path(td) / "t.gbr"
             out = Path(td) / "o.gbr"
             inp.write_text(src, encoding="ascii")
-            _engine(inp, out, "custom").run()
-            text = out.read_bytes().decode("gbk")
-            # The tiny 4-unit arc collapses to the same 5.5-grid point; it
-            # must be dropped, never emitted as a 360-degree G03 full circle.
-            self.assertNotIn("G03X0Y0", text)
-            validate_target_file(str(out), "custom")
+            _engine(inp, out, "x1").run()
+            text = out.read_text("ascii")
+            # The tiny 4-unit arc collapses on the 4.6 grid; it must be
+            # dropped rather than becoming a spurious 360-degree full circle.
+            self.assertNotIn("G03*", text)
+            validate_target_file(str(out), "x1")
 
     def test_x3_component_outline_is_not_filled_solid(self):
         src = (
@@ -441,6 +252,23 @@ class ModernProfileTests(unittest.TestCase):
             self.assertIn("X0Y0D01*", text)
             validate_target_file(str(out), "x3")
 
+    def test_multi_layer_ln_gerber_input_is_rejected(self):
+        from gerber_compressor.target_format import rewrite_gerber
+        src = (
+            HEAD + "%ADD10C,0.5*%\n%LNLayerA*%\n%LPD*%\nD10*\nX0Y0D03*\n"
+            "%LNLayerB*%\n%LPD*%\nX100000Y0D03*\nM02*\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            inp = Path(td) / "multi_ln.gbr"
+            out = Path(td) / "out.gbr"
+            inp.write_text(src, encoding="ascii")
+            with self.assertRaises(TargetFormatError):
+                rewrite_gerber(str(inp), str(out), "x1")
+            with self.assertRaises(ValueError) as ctx:
+                _engine(inp, out, "x1").run()
+            self.assertIn("多个图形图层", str(ctx.exception))
+            self.assertFalse(out.exists())
+
 
 @unittest.skipIf(QApplication is None, "PyQt5 not available")
 class FormatUITests(unittest.TestCase):
@@ -448,62 +276,67 @@ class FormatUITests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_dropdown_default_custom_and_disable_rules_restore(self):
+    def test_dropdown_has_only_standard_formats_and_no_compress_toggles_controls(self):
         w = MainWindow()
         try:
-            # Settings from prior test runs may persist; start from X2 with
-            # all options checked, then verify switching to custom.
-            w.format_combo.setCurrentIndex(w.format_combo.findData("x2"))
+            items = [w.format_combo.itemData(i) for i in range(w.format_combo.count())]
+            self.assertEqual(items, ["x1", "x2", "x3"])
+            self.assertEqual(w.format_combo.findData("custom"), -1)
+            # Switching between X1/X2/X3 keeps standard compression options enabled.
+            w.chk_no_compress.setChecked(False)
+            w.format_combo.setCurrentIndex(w.format_combo.findData("x1"))
             w._update_format_capabilities()
-            for cb in (w.chk_flashes, w.chk_strokes, w.chk_merged):
-                cb.setChecked(True)
-            w.format_combo.setCurrentIndex(w.format_combo.findData("custom"))
-            w._update_format_capabilities()
-            self.assertEqual(w.format_combo.currentData(), "custom")
-            # V17: standard aperture recognition is compatible with custom
-            # (C flashes stay C; R/P/O are written once as %AM macros).
-            self.assertTrue(w.chk_flashes.isEnabled())
-            self.assertTrue(w.chk_strokes.isEnabled())
-            self.assertFalse(w.chk_merged.isEnabled())
-            self.assertTrue(w.chk_flashes.isChecked())
-            self.assertTrue(w.chk_strokes.isChecked())
+            self.assertEqual(w._current_options().output_format, "x1")
+            self.assertTrue(w.tol_spin.isEnabled())
             self.assertTrue(w.chk_lines.isEnabled())
-            opts = w._current_options()
-            self.assertEqual(opts.output_format, "custom")
-            self.assertTrue(opts.flash_circles)
-            self.assertTrue(opts.recover_capsules)
-            self.assertFalse(opts.recover_merged_strokes)
-            # Switch to X2: checkboxes re-enable and restore preference.
-            w.format_combo.setCurrentIndex(w.format_combo.findData("x2"))
             self.assertTrue(w.chk_flashes.isEnabled())
-            self.assertTrue(w.chk_strokes.isEnabled())
             self.assertTrue(w.chk_merged.isEnabled())
-            self.assertTrue(w.chk_flashes.isChecked())
-            self.assertEqual(w._current_options().output_format, "x2")
-            # Switching back disables strokes/merged again; flashes remain
-            # available for custom.  _set_busy(False) must not break rules.
-            w.format_combo.setCurrentIndex(w.format_combo.findData("custom"))
+            self.assertEqual(w.start_btn.text(), "开始压缩")
+
+            # Enabling no-compress disables compression options and updates button text.
+            w.chk_no_compress.setChecked(True)
+            w._update_format_capabilities()
+            self.assertFalse(w.tol_spin.isEnabled())
+            self.assertFalse(w.chk_lines.isEnabled())
+            self.assertFalse(w.chk_flashes.isEnabled())
+            self.assertFalse(w.chk_compat.isEnabled())
+            self.assertTrue(w._current_options().no_compress)
+            self.assertIn("不压缩", w.start_btn.text())
+
+            # _set_busy(True -> False) preserves no-compress disabled states.
             w._set_busy(True)
             w._set_busy(False)
-            self.assertTrue(w.chk_flashes.isEnabled())
-            self.assertTrue(w.chk_strokes.isEnabled())
-            self.assertFalse(w.chk_merged.isEnabled())
+            self.assertFalse(w.tol_spin.isEnabled())
+            self.assertFalse(w.chk_lines.isEnabled())
+
+            # Disabling no-compress restores controls.
+            w.chk_no_compress.setChecked(False)
+            w._update_format_capabilities()
+            self.assertTrue(w.tol_spin.isEnabled())
+            self.assertTrue(w.chk_lines.isEnabled())
+            self.assertFalse(w._current_options().no_compress)
+            self.assertEqual(w.start_btn.text(), "开始压缩")
         finally:
-            # Do not persist the test's X2 selection into the user's settings.
-            w.format_combo.setCurrentIndex(w.format_combo.findData("custom"))
+            w.chk_no_compress.setChecked(False)
+            w.format_combo.setCurrentIndex(w.format_combo.findData("x1"))
             w._update_format_capabilities()
             w.close()
             self.app.processEvents()
 
-    def test_cli_format_option_defaults_and_parses(self):
+    def test_cli_format_and_defaults(self):
         from gerber_compressor.cli import build_parser
         p = build_parser()
         args = p.parse_args(["in.gbr"])
-        self.assertEqual(args.output_format, "custom")
-        args = p.parse_args(["in.gbr", "--format", "x1"])
         self.assertEqual(args.output_format, "x1")
+        self.assertAlmostEqual(args.tolerance_um, 0.2)
+        self.assertFalse(args.no_compress)
+        args = p.parse_args(["in.gbr", "--format", "x2", "--no-compress"])
+        self.assertEqual(args.output_format, "x2")
+        self.assertTrue(args.no_compress)
         args = p.parse_args(["in.gbr", "--gerber-version", "x3"])
         self.assertEqual(args.output_format, "x3")
+        with self.assertRaises(SystemExit):
+            p.parse_args(["in.gbr", "--format", "custom"])
 
 
 if __name__ == "__main__":

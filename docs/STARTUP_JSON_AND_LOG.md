@@ -26,14 +26,19 @@
 
 1. `GerberSlim.json`
 2. `gerberslim.json`
-3. `config.json`
-4. `autoconfig.json`
-5. `自动配置.json`
-6. `配置文件.json`
-7. `配置.json`
+3. `GerberSlim.startup.json`
+4. `gerberslim.startup.json`
+5. `startup_config.json`
+6. `config.json`
+7. `autoconfig.json`
+8. `自动配置.json`
+9. `配置文件.json`
+10. `配置.json`
 
-如果没有上述文件名，且软件目录中**恰好只有一个** `*.json` 文件，则使用该文件。
+如果没有上述文件名，先查找目录中唯一的 `*.startup.json`，若仍无且软件目录中**恰好只有一个** `*.json` 文件，则使用该文件。
 存在多个非白名单 JSON 时不会猜测，软件保持默认状态。
+
+> 冻结打包运行（`sys.frozen=True`，含 Windows `.exe` 与 Linux ELF）时，软件目录严格通过 `Path(sys.executable).resolve().parent` 定位，不使用 `sys._MEIPASS` 或依赖 `os.getcwd()`。
 
 ### 1.3 相对路径
 
@@ -59,15 +64,18 @@ JSON 内的 `input`、`output`、`output_dir`、`layer_outputs` 相对路径都�
 | 字段 | 必填 | 类型 | 说明 |
 | --- | :---: | --- | --- |
 | `input` / `input_path` / `输入` | 是 | 字符串 | 输入 Gerber / GDS / OAS 文件路径 |
-| `output` / `output_path` / `输出` | 否 | 字符串 | 单层/普通输出文件；留空自动生成 |
-| `output_dir` / `输出目录` | 否 | 字符串 | GDS/OAS 逐层或多层输出的目录 |
+| `output` / `output_path` / `输出` | 否 | 字符串 | 单层/普通输出文件（严格按指定文件名输出，不擅自添加后缀）；留空自动生成 |
+| `output_dir` / `输出目录` | 否 | 字符串 | GDS/OAS 逐层输出的目录 |
 | `overwrite` / `force` / `覆盖` | 否 | 布尔 | 是否允许覆盖已有输出，默认 `true` |
 | `auto_start` 系列（见 §3） | 否 | 布尔 | 启动后是否立即开始输出计算，默认 `true` |
-| `multi_layer` / `多层Gerber` | 否 | 布尔 | 选中的 GDS/OAS 层是否合并为一个 Gerber，默认 `true` |
+| `no_compress` / `不压缩模式` | 否 | 布尔 | 设为 `true` 时不压缩，仅输出压缩前的标准 Gerber；默认 `false`（仅输出压缩后 Gerber，不保留压缩前中间图纸） |
 | `headless` / `no_window` | 否 | 布尔 | 设为 `true` 时进入无窗口模式（不创建 Qt 窗口，自动执行） |
 | `log_file` | 否 | 字符串 | 无窗口运行日志路径（兼容现有多窗口日志协议） |
-| `status_file` | 否 | 字符串 | 无窗口原子状态 JSON 路径 |
-| `result_file` | 否 | 字符串 | 无窗口原子结果 JSON 路径 |
+| `status_file` | 否 | 字符串 | 原子状态 JSON 路径（无窗口与工作台模式均实时更新） |
+| `result_file` | 否 | 字符串 | 原子结果 JSON 路径 |
+| `cancel_file` | 否 | 字符串 | 协同取消标记文件路径；检测到该文件存在立即中止计算并清理临时文件 |
+| `auto_close_on_finish` | 否 | 布尔 | GUI 自动模式下完成后是否自动退出，默认 `false` |
+| `auto_close_on_error` | 否 | 布尔 | GUI 自动模式下发生不可恢复错误后是否自动退出并返回非零码，默认 `false` |
 | `quiet` | 否 | 布尔 | 无窗口模式静默 stdout（日志/状态/结果仍写入），默认 `false` |
 
 ### 2.2 图层选择
@@ -105,14 +113,14 @@ JSON 内的 `input`、`output`、`output_dir`、`layer_outputs` 相对路径都�
 
 规则：
 
-- 未写 `layers`：GDS/OAS 默认选中全部层（以界面层表为准）。
-- 写 `layers`：只转换列出的层。
-- 多层合并时，每个非空层输出为独立 `%LN<名称>*%` 子层；名称默认使用层号。
-- 多选层合并仅支持 `output_format = "custom"`（自定义 RS-274X）。
+- 未写 `layers`：GDS/OAS 默认选中全部层（以界面层表为准），每层分别输出一张单层标准 Gerber。
+- 写 `layers`：只转换列出的层，每层分别输出一张单层标准 Gerber。
+- 已彻底删除多层 Gerber 合并功能；配置中传入 `multi_layer: true` 会明确报错。
+- `layer_outputs` 中指定的文件名严格原样输出，不擅自添加或剥离 `.gbr` 等后缀。
 - **图层定义元数据（V30+，可选）**：`layer_definition` 与 `layer_roles_summary`
   （`fixed_rdl_layers`、`moving_rdl_layers`、`via_layers`、`rdl_layers`、
   `layer_compensation`）为 DieShiftWorkbench 对接字段。未显式写 `layers`
-  时，GUI 层表与多层 `%LN` 层名可展示元数据层名，层表提示/日志展示功能、重构
+  时，GUI 层表与逐层默认文件名可展示元数据层名，层表提示/日志展示功能、重构
   与补偿信息；显式 `layers` / `layer_outputs` 优先。`layer_compensation` 当前
   用于展示/元数据兼容，不改写压缩几何。
 
@@ -120,42 +128,28 @@ JSON 内的 `input`、`output`、`output_dir`、`layer_outputs` 相对路径都�
 
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | :---: | --- |
-| `tolerance_um` / `tolerance` / `容差` | 数值 | `0.5` | 最大几何偏差（µm） |
+| `tolerance_um` / `tolerance` / `容差` | 数值 | `0.2` | 最大几何偏差（µm） |
+| `no_compress` / `不压缩模式` | 布尔 | `false` | 不压缩，仅输出压缩前的标准 Gerber（也可写 `compress: false`） |
 | `simplify_lines` | 布尔 | `true` | 折线简化 |
 | `fit_arcs` | 布尔 | `true` | 圆弧拟合 |
 | `fit_circles` | 布尔 | `true` | 圆识别 |
 | `flash_circles` | 布尔 | `true` | 允许 C/P/R/O 标准光圈闪光 |
 | `recover_capsules` | 布尔 | `true` | 胶囊/圆形端帽恢复 |
-| `recover_merged_strokes` | 布尔 | `false` | 合并图形中的多段等宽笔画恢复（自定义格式会禁用） |
-| `workers` / `processes` | 整数 | `0` | 并行进程数，0=自动 |
-| `memory_limit_gb` / `memory` | 数值 | `0` | 内存预算 GB，0=自动 |
+| `recover_merged_strokes` | 布尔 | `true` | 合并图形中的多段等宽笔画恢复 |
+| `workers` / `processes` | 整数 | `0` | 并行进程数（硬上限，同时受 `PLP_WF_WORKERS` 限制），0=自动 |
+| `memory_limit_gb` / `memory_gb` / `memory_mb` | 数值 | `0` | 内存预算硬上限（GB 或 MB，同时受 `PLP_WF_MEMORY_LIMIT_GB` 限制），0=自动 |
 | `chunk_size_mb` / `chunk` | 数值 | `0` | 分块 MB，0=自动 |
 | `max_contour_points` | 整数 | `4000000` | 单轮廓最大点数保护 |
-| `output_format` / `format` | 字符串 | `custom` | `custom` / `x1` / `x2` / `x3` |
+| `output_format` / `format` | 字符串 | `x1` | 仅支持标准 Gerber：`x1`（默认）/ `x2` / `x3` |
 | `fast_mode` | 布尔 | `true` | 快速并行路径 |
 | `compat` / `compatibility_mode` | 布尔 | `false` | 兼容模式，等价于 `fast_mode=false` |
 | `keep_gds_library` | 布尔 | `false` | 转换后保留已解码的 GDS/OAS 库 |
 | `verbose` | 布尔 | `false` | 详细引擎日志 |
-| `package_safe` | 布尔 | `false` | 严格封装安全：每个封装一个复合宏或整包 G36（低压缩、计数最稳） |
-| `package_group` | 布尔 | `true` | 重复完整 `Package_*` 封装整包宏分组（纯压缩/安全增益） |
-| `macro_safe` | 布尔 | `false` | 可选：对含封装证据的图纸禁用逐图形宏；保留 C 闪光/G36/圆弧压缩 |
 
 同时支持反向别名：`no_lines`、`no_arcs`、`no_circles`、`no_flashes`、
-`no_strokes`、`no_merged_strokes`。
+`no_strokes`、`no_merged_strokes`、`compress`。
 
-输出格式别名包括：`自定义RS-274X`、`custom_rs274x`、`自定义`、`X2` 等。
-
-### 2.4 封装计数与压缩策略
-
-| 模式 | JSON | 行为 | 适用 |
-| --- | --- | --- | --- |
-| V23 原始 | `package_safe=false`, `macro_safe=false` | 完全保留 V23 逐图形宏化，压缩率最高，封装计数风险最高 | 只关心体积、可接受机台封装数异常 |
-| **压缩优先（默认）** | `package_safe=false`, `macro_safe=false`, `package_group=true` | 重复完整封装 → 整包复合宏；唯一/少量封装 → V23 逐图形压缩；无 Package_* 保持 V23 | 默认，保证压缩率不退化 |
-| 宏安全增强 | `package_safe=false`, `macro_safe=true` | 在上一行基础上禁用逐图形/圆弧宏，保留 C 闪光/G36 | 需要降低逐图形宏风险；部分矩形图纸可能变大 |
-| 严格安全 | `package_safe=true`（`macro_safe` 可忽略） | 每个封装一个复合宏 Flash 或整包 G36，禁止成员 D03 | 机台按所有 D03 统计封装、必须保证计数 |
-| V23 原始快捷 | `v23_exact=true` | 等价于 `package_safe=false`, `macro_safe=false`, `package_group=false` | 完全复现 V23 行为 |
-
-注意：压缩优先/宏安全模式仍保留标准 C 光圈 D03 闪光。如果目标机台把主图层所有 D03（包括标准 C Flash）都计为封装，请使用严格安全模式。`package_group` 可单独关闭重复封装整包宏分组。
+输出格式仅支持标准 Gerber 及其别名：`x1` / `Gerber X1` / `RS-274X`、`x2` / `Gerber X2`、`x3` / `Gerber X3`。已取消自定义 RS-274X 模式，传入 `custom` / `自定义RS-274X` 会明确报错。
 
 ---
 
@@ -194,25 +188,25 @@ JSON 内的 `input`、`output`、`output_dir`、`layer_outputs` 相对路径都�
 
 ## 4. 完整示例
 
-### 4.1 无人值守：启动即计算，自定义格式，多层合并
+### 4.1 无人值守：启动即计算，标准 Gerber X1，逐层独立输出
 
 ```json
 {
   "input": "input/panel.oas",
-  "output": "output/panel_compressed.gbr",
+  "output_dir": "output",
   "layers": "1,2,3,11",
   "layer_outputs": {
-    "1": "M1",
-    "2": "M2",
-    "3": "RDL",
-    "11": "VIA"
+    "1": "M1.gbr",
+    "2": "M2.gbr",
+    "3": "RDL.gbr",
+    "11": "VIA.gbr"
   },
-  "multi_layer": true,
   "overwrite": true,
   "auto_start": true,
   "options": {
-    "output_format": "custom",
-    "tolerance_um": 0.5,
+    "output_format": "x1",
+    "tolerance_um": 0.2,
+    "no_compress": false,
     "workers": 4,
     "memory_limit_gb": 8,
     "chunk_size_mb": 16,
@@ -337,11 +331,13 @@ AI/脚本可优先匹配：
 ### 7.1 触发条件（命中任一即进入无窗口，绝不导入 PyQt5）
 
 1. CLI 参数：`--no-window` / `--headless`（也接受 `--no-gui` / `--cli`）、
-   `--config <GerberSlim.json>` / `-c`；`--status-file` / `--result` 等无窗口参数；
+   `--config <GerberSlim.json>` / `-c`；`--status-file` / `--result` / `--cancel-file` 等无窗口参数；
 2. 配置文件 JSON 中 `"headless": true` 或 `"no_window": true`（`no_gui` 同义）；
 3. 环境变量 `PLP_WF_HEADLESS=1` 或 `GERBERSLIM_HEADLESS=1`；
-4. 兼容 DieShiftWorkbench 注入：`PLP_WF_STARTUP_CONFIG` 指向配置文件，
-   `PLP_WF_STATUS_FILE` 作为未配置 `status_file` 时的兜底。
+4. Linux 服务器环境未设置 `DISPLAY` 且未设置 `WAYLAND_DISPLAY`（且未显式设置 `QT_QPA_PLATFORM`）时，自动进入零 Qt 无窗口模式；
+5. 完整兼容 DieShiftWorkbench 环境变量：`DIE_SHIFT_WORKBENCH`、`PLP_WF_STARTUP_CONFIG`、`PLP_WF_INPUT_DIR`、`PLP_WF_OUTPUT_DIR`、`PLP_WF_JOB_DIR`、`PLP_WF_JOB_NAME`、`PLP_WF_STATUS_FILE`、`PLP_WF_RESULT_FILE`、`PLP_WF_CANCEL_FILE`、`PLP_WF_AUTO_CLOSE_ON_ERROR`、`PLP_WF_INITIAL_TAB`、`PLP_WF_WORKERS`、`PLP_WF_MEMORY_LIMIT_GB`。
+6. 多工作区并行隔离（V40+）：启动与创建进程池前自动清除 `PYINSTALLER_RESET_ENVIRONMENT` 并在工作进程强制单线程 BLAS/OpenMP（`OMP/OPENBLAS/MKL/NUMEXPR_NUM_THREADS=1`）；工作台联动或启动 JSON 模式下禁止回写全局 `QSettings`。
+6. 协同取消与信号处理：支持周期轮询 `cancel_file` 以及 POSIX `SIGTERM` / `SIGINT` 信号，收到取消/终止信号后立即终止后台工作进程、清理临时目录及 `.tmp`/`.part` 文件并写入取消状态后以退出码 `130` 退出。
 
 配置查找优先级：`--config` > `PLP_WF_STARTUP_CONFIG` > `GERBERSLIM_CONFIG_PATH`
 > exe/软件目录启动 JSON > 当前工作目录启动 JSON。`--config` 相对路径按当前
@@ -357,6 +353,7 @@ AI/脚本可优先匹配：
 | `--log` / `--log-file <path>` | 覆盖运行日志路径 |
 | `--status-file <path>` | 覆盖原子状态 JSON 路径 |
 | `--result` / `--result-file` / `--result-json <path>` | 覆盖原子结果 JSON 路径 |
+| `--no-compress` | 不压缩模式，仅输出压缩前的标准 Gerber 图纸 |
 | `--force` | 允许覆盖已有输出 |
 | `--quiet` | 静默 stdout（日志/状态/结果仍完整写入） |
 

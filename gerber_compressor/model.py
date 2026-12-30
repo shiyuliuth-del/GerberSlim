@@ -176,49 +176,33 @@ class ChunkSpec:
 
 @dataclass
 class Options:
-    tolerance_um: float = 0.5
+    tolerance_um: float = 0.2
     simplify_lines: bool = True
     fit_arcs: bool = True
     fit_circles: bool = True
     flash_circles: bool = True
-    # Internal profile capability: allow native C-aperture circle flashes
-    # even when R/O/P standard aperture flashes are disabled (custom RS-274X
-    # supports C flashes natively but not R/O/P apertures).
-    circle_flashes: bool = False
     recover_capsules: bool = True
     recover_merged_strokes: bool = True
     workers: int = 0
     memory_limit_gb: float = 0.0
     chunk_size_mb: float = 0.0
     max_contour_points: int = 4_000_000
+    # Single GDS/OAS layer number to export into one Gerber drawing.
+    # Empty string is only valid when the GDS/OAS contains a single layer.
     gds_layers: str = ""
-    # Ordered (layer_number, layer_name) pairs for multi-layer single-Gerber
-    # export; when non-empty, all listed layers are exported as %LN sublayers.
-    gds_layer_names: tuple[tuple[int, str], ...] = ()
-    output_format: str = "custom"
+    output_format: str = "x1"
+    # Standalone uncompressed mode: skip geometric compression and output only
+    # the pre-compression standard Gerber drawing.
+    no_compress: bool = False
     # Internal GUI batch hint: keep the parsed GDS/OAS library across the
     # per-layer runs, then release it when the batch finishes.
     keep_gds_library: bool = False
     fast_mode: bool = True
     verbose: bool = False
-    # Opt-in V24+ package-aware safety.  The default is the V23-compatible
-    # per-polygon compression path for maximum compression ratio; enabling
-    # this keeps each package as one compound macro flash or whole-package G36.
-    package_safe: bool = False
-    # Group repeated complete Package_* geometry into one compound macro per
-    # package.  This is a pure compression/safety win over V23.
-    package_group: bool = True
     overwrite: bool = True
     # Legacy inferred fill for closed D01 outlines.  Off by default: a
     # stroked closed outline is hollow in Gerber unless explicitly filled.
     fill_closed_paths: bool = False
-    # Internal: custom RS-274X supports one contour per G36 region; reject
-    # nested/hole contours instead of silently filling them.
-    reject_nested_contours: bool = False
-    # Optional extra safety: suppress per-shape macroization for package
-    # drawings, keeping standard C flashes/G36.  Disabled by default so
-    # compression never regresses on unique rectangle-heavy packages.
-    macro_safe: bool = False
 
     def validate(self) -> None:
         if not math.isfinite(self.tolerance_um) or self.tolerance_um < 0:
@@ -231,12 +215,23 @@ class Options:
             raise ValueError("并行进程数不能为负数")
         if self.max_contour_points < 1000:
             raise ValueError("单个轮廓点数上限过小")
-        if self.gds_layer_names:
-            from .layer_spec import LayerSpecError, normalize_layer_specs
-            try:
-                normalize_layer_specs(self.gds_layer_names)
-            except LayerSpecError as exc:
-                raise ValueError(str(exc)) from exc
+        if self.gds_layers and self.gds_layers.strip():
+            parts = [
+                p.strip()
+                for p in self.gds_layers.replace(";", ",").replace(" ", ",").split(",")
+                if p.strip()
+            ]
+            if len(parts) > 1:
+                raise ValueError(
+                    "一张图纸只能包含一层图形，GDS 层号只能指定单个层号"
+                )
+            if len(parts) == 1:
+                try:
+                    layer_num = int(parts[0])
+                except ValueError as exc:
+                    raise ValueError(f"非法 GDS 层号: {self.gds_layers!r}") from exc
+                if layer_num < 0:
+                    raise ValueError(f"GDS 层号不能为负数: {layer_num}")
         from .profiles import get_profile
         get_profile(self.output_format)
 

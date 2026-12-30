@@ -88,7 +88,7 @@ class ValidationTests(unittest.TestCase):
             detect_hardware(), log_cb=logs.append,
         ).run()
         self.assertTrue(result.gerber_version)
-        self.assertIn("自定义RS-274X", result.gerber_version)
+        self.assertIn("Gerber X1", result.gerber_version)
         self.assertTrue(any("Gerber 版本校验通过" in line for line in logs))
 
 

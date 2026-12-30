@@ -14,10 +14,35 @@ D 码笔画也被展开成区域轮廓，导致文件极大。程序在可配置
 - 无 `G36` 的纯 `D01` 折线路径：开放路径拟合 `G01/G02/G03`；闭合的
   焊盘/大铜面转换为 `G36/G37` 填充区域，细走线保留原描边
 
-直接选择 `.gds` / `.oas` 时，程序先自动转换为 Gerber，再压缩。转换后的
-Gerber 与压缩结果都会保留（默认 `<名称>_converted.gbr` 与
-`<名称>_compressed.gbr`）。原始文件永远不会被修改；输出先写临时文件，
-成功后原子替换。
+直接选择 `.gds` / `.oas` 时，程序对每个选中的层单独转换并输出一张单层标准
+Gerber（支持 **Gerber X1（默认）** / **Gerber X2** / **Gerber X3**；最大几何偏差
+默认 **0.2 µm**）。默认仅输出压缩后的 Gerber 图纸，不保留压缩前的中间图纸；
+如需仅获取压缩前的标准 Gerber，可勾选 **“不压缩模式”**（CLI `--no-compress` /
+JSON `"no_compress": true`），此时仅输出压缩前的标准 Gerber。输出文件名严格
+按照图层表格或配置中填写的目标 Gerber 文件名，不擅自添加或修改后缀。原始文件
+永远不会被修改；输出先写临时文件，成功后原子替换。
+
+---
+
+## V31 更新（单层标准 Gerber X1、不压缩模式、Linux 离线打包与多工作区并行隔离）
+
+- **仅单层标准 Gerber，默认 Gerber X1**：
+  - 彻底删除多层 Gerber 合并功能，一张 Gerber 图纸只包含单层图形（GDS/OAS 多选层时按每层分别输出独立图纸；含多个 `%LN` 图形层的 Gerber 输入会被拒绝）。
+  - 取消自定义 RS-274X 模式，仅支持标准 **Gerber X1（默认）**、**Gerber X2**、**Gerber X3**；标准输出统一补齐显式 `%LPD*%` 并对拟合/重标定圆弧启用 3-unit 半径一致性调优。
+- **默认最大几何偏差 `0.2 µm`**：GUI、CLI 与启动 JSON 均默认 `0.2 µm`（QSettings 键升级为 `tolerance_v3`）。
+- **默认不保存压缩前图纸 + 独立不压缩模式 + 严格目标文件名**：
+  - 默认压缩模式下，GDS/OAS 转换产生的压缩前中间文件仅存于临时目录，运行结束后自动清理，输出目录**不残留** `*_converted.gbr`。
+  - 支持独立 **不压缩模式**（GUI 复选框 / CLI `--no-compress` / JSON `no_compress: true`）：跳过几何压缩，仅输出压缩前的标准 Gerber 图纸。
+  - 图层表格中的“目标 Gerber 文件名”以及配置中显式指定的输出文件名严格原样使用，不擅自追加或修改 `.gbr`、`_compressed`、`_converted` 等任何后缀。
+- **Linux 完整适配与离线一键打包**：
+  - 新增纯 LF、可执行权限的离线一键打包脚本 `BUILD_LINUX.sh`（严禁联网下载），自动检测本地 Python / `.venv` 与离线依赖，通过 `GerberSlim.spec` 输出与 Windows `.exe` 同主名的单文件 Linux ELF（`dist/GerberSlim_V31`，`console=True`、`icon=None`），清理旧版 Linux 产物同时保留 `dist/` 下共存的 Windows `.exe`。
+  - 冻结运行统一使用 `Path(sys.executable).resolve().parent` 定位同目录配置与运行日志；启动外部工具时自动清洗 PyInstaller 注入的 `LD_LIBRARY_PATH` / `_MEIPASS2` / `_PYI_*` / `QT_PLUGIN_PATH`。
+  - 完整适配 DieShiftWorkbench V30+ 协同协议：支持 Linux 无 `DISPLAY`/`WAYLAND_DISPLAY` 自动零 Qt 无窗口运行、`cancel_file` 协同取消、`auto_close_on_finish`/`auto_close_on_error`、`SIGTERM`/`SIGINT` 优雅停止与临时文件清理，以及 `DIE_SHIFT_WORKBENCH` / `PLP_WF_*` 全量环境变量。
+- **DieShiftWorkbench V40 多工作区并行防冲突与配额控制**：
+  - 在 `multiprocessing.freeze_support()` 之后及创建 `ProcessPoolExecutor` 前自动清除 `PYINSTALLER_RESET_ENVIRONMENT`，并在父/子进程初始化阶段强制设置 `OMP/OPENBLAS/MKL/NUMEXPR_NUM_THREADS=1`，杜绝 onefile 重复解压与 BLAS 线程风暴。
+  - `hardware.py` 与 `autoconfig.py` 优先读取环境变量 `PLP_WF_WORKERS`、`PLP_WF_MEMORY_LIMIT_GB` 及启动 JSON 中的 `workers` / `memory_mb` 作为并发与内存硬上限。
+  - `DIE_SHIFT_WORKBENCH=1` 或通过启动 JSON 传入任务启动时，禁止回写全局 `QSettings("GerberSlim", "GerberSlim")`，防止多工作区并行互相覆盖参数。
+- **验证**：全量自动化测试 **217** 个全部通过（含单层标准 Gerber、不压缩模式、严格文件名、无 `DISPLAY` 零 Qt 运行、`cancel_file`/`SIGTERM` 清理与 V40 多实例并行隔离回归）。
 
 ---
 

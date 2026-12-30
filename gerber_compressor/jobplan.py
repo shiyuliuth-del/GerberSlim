@@ -1,7 +1,9 @@
 """Pure-Python startup job planning shared by the GUI and headless modes.
 
 Keeping output-path/conflict/layer-name planning in one place guarantees that
-``GerberSlim.json`` produces exactly the same jobs in GUI and no-window runs.
+``GerberSlim.json`` produces exactly the same single-layer jobs in GUI and
+no-window runs.  Every exported Gerber drawing contains strictly one layer,
+and explicit target filenames are used verbatim without adding suffixes.
 """
 from __future__ import annotations
 
@@ -11,43 +13,26 @@ from pathlib import Path
 
 from .autoconfig import AutoConfig
 from .inputs import is_gds_input
-from .layer_spec import LayerSpecError, normalize_layer_specs
 from .model import Options
-from .profiles import get_profile
 
 
 class JobPlanError(ValueError):
     """Raised when a startup configuration cannot produce safe jobs."""
 
 
-def _default_output(path: str) -> str:
+def _default_output(path: str, *, no_compress: bool = False) -> str:
     root, ext = os.path.splitext(path)
+    suffix = "_uncompressed" if no_compress else "_compressed"
     if is_gds_input(path):
-        return root + "_compressed.gbr"
-    return root + "_compressed" + (ext or ".gbr")
+        return root + suffix + ".gbr"
+    return root + suffix + (ext or ".gbr")
 
 
-def _predicted_converted_path(path: str) -> str:
-    root, ext = os.path.splitext(path)
-    if root.lower().endswith("_compressed"):
-        root = root[: -len("_compressed")]
-    return root + "_converted.gbr"
-
-
-def _display_layer_name(raw: str) -> str:
-    if not raw:
-        return ""
-    base = os.path.basename(str(raw).strip().replace("\\", "/"))
-    text = base
-    if text.lower().endswith(".gbr"):
-        text = text[:-4]
-    return text
-
-
-def _ensure_gbr(target: str) -> str:
-    if not os.path.splitext(target)[1]:
-        target += ".gbr"
-    return target
+def _default_layer_filename(name: str) -> str:
+    """Ensure auto-generated metadata names have a .gbr default extension."""
+    if os.path.splitext(name)[1]:
+        return name
+    return name + ".gbr"
 
 
 def build_auto_gds_jobs(
@@ -56,7 +41,7 @@ def build_auto_gds_jobs(
     inp: str,
     available_layers: list[int],
 ) -> list[tuple[str, str, Options, int | None]]:
-    """Plan jobs for a GDS/OAS input exactly like the auto-config GUI path."""
+    """Plan independent single-layer jobs for a GDS/OAS input."""
     inp = os.path.abspath(inp)
     available = [int(x) for x in available_layers]
     if not available:
@@ -78,7 +63,7 @@ def build_auto_gds_jobs(
     reserved: dict[str, str] = {inp.casefold(): "输入文件"}
 
     def resolve_raw(raw: str) -> str:
-        expanded = os.path.expanduser(os.path.expandvars(str(raw)))
+        expanded = os.path.expanduser(os.path.expandvars(str(raw).strip()))
         if os.path.isabs(expanded):
             return os.path.normpath(expanded)
         if cfg.output_dir is not None:
@@ -87,91 +72,21 @@ def build_auto_gds_jobs(
             return os.path.normpath(os.path.join(cfg.base_dir, expanded))
         return os.path.normpath(os.path.join(base_input_dir, expanded))
 
-    if cfg.multi_layer:
-        meta_names = (
-            cfg.default_layer_names(layers) if cfg.layers is None else {}
-        )
-        explicit_names: dict[int, str] = {}
-        used_names: set[str] = set()
-        for layer in layers:
-            raw = cfg.layer_outputs.get(layer)
-            if raw:
-                name = _display_layer_name(str(raw))
-                if not name:
-                    raise JobPlanError(
-                        f"第 {layer} 层配置的目标名称为空：{raw!r}"
-                    )
-                explicit_names[layer] = name
-                used_names.add(name.casefold())
-        mapping_raw: list[tuple[int, str]] = []
-        for layer in layers:
-            raw = cfg.layer_outputs.get(layer)
-            if raw:
-                name = explicit_names[layer]
-            else:
-                candidate = meta_names.get(layer) if cfg.layers is None else None
-                if candidate and candidate.casefold() not in used_names:
-                    name = candidate
-                    used_names.add(name.casefold())
-                else:
-                    name = f"{stem}_L{layer}"
-            mapping_raw.append((layer, name))
-        try:
-            mapping = normalize_layer_specs(mapping_raw)
-        except LayerSpecError as exc:
-            raise JobPlanError(str(exc)) from exc
-        if (len(mapping) > 1
-                and get_profile(options.output_format).id != "custom"):
-            raise JobPlanError("多层 Gerber 仅支持自定义RS-274X 输出格式")
-        if cfg.output_path:
-            target = os.path.normpath(cfg.output_path)
-        elif len(mapping) == 1:
-            layer = mapping[0][0]
-            raw = cfg.layer_outputs.get(layer)
-            if raw:
-                target = resolve_raw(raw)
-            else:
-                target = os.path.normpath(os.path.join(
-                    cfg.output_dir or base_input_dir,
-                    mapping[0][1] + ".gbr",
-                ))
-        else:
-            target = os.path.normpath(os.path.join(
-                cfg.output_dir or base_input_dir,
-                f"{stem}_compressed.gbr",
-            ))
-        target = _ensure_gbr(target)
-        target_abs = os.path.abspath(target)
-        key = target_abs.casefold()
-        if key in reserved:
-            raise JobPlanError(
-                f"多层 Gerber 输出路径与{reserved[key]}冲突：{target_abs}"
-            )
-        converted = os.path.abspath(_predicted_converted_path(target_abs)).casefold()
-        if converted in reserved:
-            raise JobPlanError(
-                f"多层 Gerber 转换中间文件与{reserved[converted]}冲突：{converted}"
-            )
-        if os.path.exists(target_abs) and not cfg.overwrite:
-            raise JobPlanError("输出文件已存在且 overwrite=false：" + target_abs)
-        return [(
-            inp,
-            target_abs,
-            replace(
-                options,
-                gds_layers=",".join(str(x) for x in layers),
-                gds_layer_names=mapping,
-                overwrite=bool(cfg.overwrite),
-            ),
-            None,
-        )]
+    meta_names = cfg.default_layer_names(layers) if cfg.layers is None else {}
+    used_auto_names: set[str] = set()
+    for layer in layers:
+        raw = cfg.layer_outputs.get(layer)
+        if raw:
+            used_auto_names.add(os.path.basename(str(raw).strip()).casefold())
 
     jobs: list[tuple[str, str, Options, int | None]] = []
     existing: list[str] = []
     for layer in layers:
         raw = cfg.layer_outputs.get(layer)
-        if raw:
-            target = resolve_raw(raw)
+        if raw and str(raw).strip():
+            # Strictly honor the configured target filename verbatim without
+            # appending any extension or suffix.
+            target = resolve_raw(str(raw))
         elif cfg.output_path:
             if len(layers) == 1:
                 target = os.path.normpath(cfg.output_path)
@@ -179,27 +94,28 @@ def build_auto_gds_jobs(
                 root, ext = os.path.splitext(cfg.output_path)
                 target = os.path.normpath(f"{root}_L{layer}{ext or '.gbr'}")
         else:
-            name = f"{stem}_L{layer}.gbr"
+            candidate = meta_names.get(layer) if cfg.layers is None else None
+            if candidate:
+                fname = _default_layer_filename(candidate)
+                if fname.casefold() in used_auto_names:
+                    fname = f"{stem}_L{layer}.gbr"
+                else:
+                    used_auto_names.add(fname.casefold())
+            else:
+                fname = f"{stem}_L{layer}.gbr"
             target = os.path.normpath(
-                os.path.join(cfg.output_dir or base_input_dir, name)
+                os.path.join(cfg.output_dir or base_input_dir, fname)
             )
-        target = _ensure_gbr(target)
-        key = target.casefold()
+        target_abs = os.path.abspath(target)
+        key = target_abs.casefold()
         if key in reserved:
-            raise JobPlanError(f"第 {layer} 层输出路径冲突：{target}")
-        converted = os.path.abspath(_predicted_converted_path(target)).casefold()
-        if converted in reserved:
-            raise JobPlanError(
-                f"第 {layer} 层转换中间文件路径冲突：{converted}"
-            )
+            raise JobPlanError(f"第 {layer} 层输出路径冲突：{target_abs}")
         reserved[key] = f"层 {layer} 输出"
-        if converted != key:
-            reserved[converted] = f"层 {layer} 转换文件"
-        if os.path.exists(target):
-            existing.append(target)
+        if os.path.exists(target_abs):
+            existing.append(target_abs)
         jobs.append((
             inp,
-            target,
+            target_abs,
             replace(options, gds_layers=str(layer), overwrite=bool(cfg.overwrite)),
             layer,
         ))
@@ -217,6 +133,8 @@ def build_auto_jobs(
     cfg: AutoConfig,
     inp: str | None = None,
     available_layers: list[int] | None = None,
+    *,
+    cancel_event=None,
 ) -> list[tuple[str, str, Options, int | None]]:
     """Plan all jobs for a startup configuration (GDS/OAS or Gerber)."""
     inp = os.path.abspath(inp or cfg.input_path)
@@ -229,9 +147,13 @@ def build_auto_jobs(
         raise JobPlanError(f"参数无效：{exc}") from exc
     if is_gds_input(inp):
         if available_layers is None:
-            from .converter import list_layers
+            from .converter import ConversionCancelled, list_layers
             try:
-                available_layers = [layer for layer, _ in list_layers(inp)]
+                available_layers = [
+                    layer for layer, _ in list_layers(inp, cancel_event=cancel_event)
+                ]
+            except ConversionCancelled:
+                raise
             except Exception as exc:
                 raise JobPlanError(
                     f"GDS/OAS 层列表读取失败：{exc}"
@@ -240,7 +162,7 @@ def build_auto_jobs(
 
     out = cfg.output_path
     if not out:
-        default = _default_output(inp)
+        default = _default_output(inp, no_compress=bool(options.no_compress))
         if cfg.output_dir:
             out = os.path.join(cfg.output_dir, os.path.basename(default))
         else:

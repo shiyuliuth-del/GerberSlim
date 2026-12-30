@@ -128,8 +128,8 @@ class HeadlessRunV30Tests(unittest.TestCase):
             "options": {
                 "workers": 1,
                 "chunk_size_mb": 1,
-                "tolerance_um": 0.5,
-                "output_format": "custom",
+                "tolerance_um": 0.2,
+                "output_format": "x1",
             },
         }
         if extra:
@@ -263,11 +263,12 @@ class HeadlessRunV30Tests(unittest.TestCase):
             self.assertIn("RC 0 QT False", proc.stdout)
             self.assertTrue((d / "out.gbr").is_file())
 
-    def test_gds_multilayer_uses_metadata_layer_names_when_layers_omitted(self):
+    def test_gds_per_layer_uses_metadata_layer_names_when_layers_omitted(self):
         try:
             import gdstk
         except Exception:
             self.skipTest("gdstk not installed")
+        from gerber_compressor.target_format import validate_target_file
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
@@ -280,7 +281,6 @@ class HeadlessRunV30Tests(unittest.TestCase):
             cfg_path = d / "GerberSlim.json"
             cfg_path.write_text(json.dumps({
                 "input": "panel.gds",
-                "output": "out.gbr",
                 "headless": True,
                 "log_file": "run.log",
                 "status_file": "status.json",
@@ -306,11 +306,20 @@ class HeadlessRunV30Tests(unittest.TestCase):
                 ["--no-window", "--config", str(cfg_path)]
             )
             self.assertEqual(rc, 0, stderr)
-            out = d / "out.gbr"
-            self.assertTrue(out.is_file())
-            text = out.read_bytes().decode("gbk")
-            self.assertIn("%LNRDL_Fixed*%", text)
-            self.assertIn("%LNRDL_Move*%", text)
+            out1 = d / "RDL_Fixed.gbr"
+            out2 = d / "RDL_Move.gbr"
+            self.assertTrue(out1.is_file())
+            self.assertTrue(out2.is_file())
+            self.assertFalse((d / "RDL_Fixed_converted.gbr").exists())
+            self.assertFalse((d / "RDL_Move_converted.gbr").exists())
+            for p in (out1, out2):
+                validate_target_file(str(p), "x1")
+                self.assertNotIn("%LN", p.read_text("ascii"))
+            result = json.loads((d / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                result["outputs"],
+                [str(out1.resolve()), str(out2.resolve())],
+            )
             log_text = (d / "run.log").read_text(encoding="utf-8")
             self.assertIn("层名=", log_text)
             self.assertIn("补偿=", log_text)
@@ -320,6 +329,7 @@ class HeadlessRunV30Tests(unittest.TestCase):
             import gdstk
         except Exception:
             self.skipTest("gdstk not installed")
+        from gerber_compressor.target_format import validate_target_file
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             lib = gdstk.Library("LIB", unit=1e-6, precision=1e-9)
@@ -347,8 +357,12 @@ class HeadlessRunV30Tests(unittest.TestCase):
                 ["--no-window", "--config", str(cfg_path)]
             )
             self.assertEqual(rc, 0, stderr)
-            text = (d / "out.gbr").read_bytes().decode("gbk")
-            self.assertIn("%LNpanel_L10*%", text)
+            out = d / "out.gbr"
+            self.assertTrue(out.is_file())
+            self.assertFalse((d / "ShouldNotOverride.gbr").exists())
+            validate_target_file(str(out), "x1")
+            text = out.read_text("ascii")
+            self.assertNotIn("%LN", text)
             self.assertNotIn("ShouldNotOverride", text)
 
 
@@ -364,7 +378,7 @@ class LayerMetadataGuiV30Tests(unittest.TestCase):
             cfg_path.write_text(json.dumps({
                 "input": "panel.gds",
                 "auto_start": False,
-                "output_format": "custom",
+                "output_format": "x1",
                 "layer_definition": {"layers": [
                     {"layer_key": "10/0", "name": "RDL_Fixed",
                      "function": "线路", "reconstruct": "固定RDL",
@@ -395,8 +409,8 @@ class LayerMetadataGuiV30Tests(unittest.TestCase):
                     w._on_layers_done(str(inp), 1, [(10, 5), (20, 7)])
                     e0 = w.gds_table.cellWidget(0, 3)
                     e1 = w.gds_table.cellWidget(1, 3)
-                    self.assertEqual(e0.text(), "RDL_Fixed")
-                    self.assertEqual(e1.text(), "RDL_Move")
+                    self.assertEqual(e0.text(), "RDL_Fixed.gbr")
+                    self.assertEqual(e1.text(), "RDL_Move.gbr")
                     self.assertIn("补偿：+1.5 µm", e0.toolTip())
                     self.assertIn("补偿：-2 µm", e1.toolTip())
                     self.assertIn("图层定义", w.gds_status.toolTip())

@@ -17,6 +17,7 @@ ROOT_FILES = (
     "main.py",
     "GerberSlim.bat",
     "build_windows.bat",
+    "BUILD_LINUX.sh",
     "GerberSlim.spec",
     "VERSION",
     "requirements.txt",

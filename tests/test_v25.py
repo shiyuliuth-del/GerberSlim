@@ -54,7 +54,6 @@ class RunLogV25Tests(unittest.TestCase):
                 ["GerberSlim.log"],
             )
 
-
     def test_log_path_cannot_truncate_protected_input_or_config(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -69,7 +68,6 @@ class RunLogV25Tests(unittest.TestCase):
                 cfg.read_text(encoding="utf-8"),
                 "{\"input\":\"input.gbr\"}",
             )
-            # Default candidates skip a protected collision and fall back.
             good = d / "GerberSlim.log"
             with mock.patch(
                 "gerber_compressor.runlog._candidate_paths",
@@ -118,8 +116,7 @@ class RunLogV25Tests(unittest.TestCase):
 
 
 class StartupJsonV25Tests(unittest.TestCase):
-
-    def test_overwrite_false_preserves_existing_converted_intermediate(self):
+    def test_overwrite_false_never_creates_or_touches_converted_intermediate(self):
         from gerber_compressor.engine import CompressionEngine
         from gerber_compressor.hardware import detect_hardware
         from gerber_compressor.model import Options
@@ -138,24 +135,25 @@ class StartupJsonV25Tests(unittest.TestCase):
             lib.write_gds(str(inp))
             existing = d / "out_converted.gbr"
             existing.write_text("KEEP-ME", encoding="ascii")
-            CompressionEngine(
+            result = CompressionEngine(
                 str(inp), str(out),
                 Options(
-                    workers=1, chunk_size_mb=1, tolerance_um=0.5,
-                    output_format="custom", gds_layers="1",
+                    workers=1, chunk_size_mb=1, tolerance_um=0.2,
+                    output_format="x1", gds_layers="1",
                     overwrite=False,
                 ),
                 detect_hardware(),
             ).run()
             self.assertEqual(existing.read_text(encoding="ascii"), "KEEP-ME")
             self.assertTrue(out.exists())
-            self.assertTrue((d / "out_source.gbr").exists())
+            self.assertEqual(result.converted_path, "")
+            self.assertFalse((d / "out_source.gbr").exists())
             with self.assertRaises(ValueError):
                 CompressionEngine(
                     str(inp), str(out),
                     Options(
-                        workers=1, chunk_size_mb=1, tolerance_um=0.5,
-                        output_format="custom", gds_layers="1",
+                        workers=1, chunk_size_mb=1, tolerance_um=0.2,
+                        output_format="x1", gds_layers="1",
                         overwrite=False,
                     ),
                     detect_hardware(),
@@ -182,57 +180,9 @@ class StartupJsonV25Tests(unittest.TestCase):
                 cfg = load_startup_config(str(cfg_path))
                 self.assertEqual(cfg.auto_start, bool(value), alias)
 
-
-    def test_protected_standard_flashes_are_lowered_to_g36(self):
-        from gerber_compressor.target_format import (
-            rewrite_gerber, validate_custom_rs274x,
-        )
-        text = (
-            "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n"
-            "G04 GERBERSLIM PACKAGE PROTECT 1*\n"
-            "%ADD10C,0.5*%\n%ADD11R,0.2X0.1*%\n"
-            "D10*\nX0Y0D03*\nD11*\nX100000Y0D03*\nM02*\n"
-        )
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            inp = d / "protected.gbr"
-            out = d / "out.gbr"
-            inp.write_text(text, encoding="ascii")
-            rewrite_gerber(str(inp), str(out), "custom")
-            validate_custom_rs274x(str(out))
-            result = out.read_bytes().decode("gbk")
-            self.assertEqual(result.count("D03*"), 0)
-            self.assertEqual(result.count("%AMMACRO"), 0)
-            self.assertEqual(result.count("G36*"), 2)
-            self.assertRegex(result, r"G0[23]")
-
-
-    def test_protected_zero_length_circular_stroke_stays_g36(self):
-        from gerber_compressor.target_format import (
-            rewrite_gerber, validate_custom_rs274x,
-        )
-        text = (
-            "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n"
-            "G04 GERBERSLIM PACKAGE PROTECT 1*\n"
-            "%ADD10C,0.6*%\nD10*\nX0Y0D02*\nX0Y0D01*\nM02*\n"
-        )
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            inp = d / "zero.gbr"
-            out = d / "out.gbr"
-            inp.write_text(text, encoding="ascii")
-            rewrite_gerber(str(inp), str(out), "custom")
-            validate_custom_rs274x(str(out))
-            result = out.read_bytes().decode("gbk")
-            self.assertEqual(result.count("D03*"), 0)
-            self.assertEqual(result.count("%AMMACRO"), 0)
-            self.assertEqual(result.count("G36*"), 1)
-            self.assertRegex(result, r"G0[23]")
-
-
     def test_p_aperture_accepts_two_parameter_form(self):
         from gerber_compressor.target_format import (
-            rewrite_gerber, validate_custom_rs274x,
+            rewrite_gerber, validate_target_file,
         )
         text = (
             "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n"
@@ -243,34 +193,15 @@ class StartupJsonV25Tests(unittest.TestCase):
             inp = d / "p.gbr"
             out = d / "out.gbr"
             inp.write_text(text, encoding="ascii")
-            rewrite_gerber(str(inp), str(out), "custom")
-            validate_custom_rs274x(str(out))
-            result = out.read_bytes().decode("gbk")
+            rewrite_gerber(str(inp), str(out), "x1")
+            validate_target_file(str(out), "x1")
+            result = out.read_text("ascii")
+            self.assertIn("%ADD10P,1X6X0*%", result)
             self.assertEqual(result.count("D03*"), 1)
-            self.assertEqual(result.count("%AMMACRO"), 1)
-            self.assertEqual(result.count("G36*"), 0)
 
-
-    def test_v23_exact_alias_disables_both_safety_modes(self):
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            drawing = d / "drawing.gbr"
-            _small_gerber(drawing)
-            cfg_path = d / "GerberSlim.json"
-            cfg_path.write_text(json.dumps({
-                "input": drawing.name,
-                "v23_exact": True,
-                "package_safe": True,
-                "macro_safe": True,
-            }), encoding="utf-8")
-            cfg = load_startup_config(str(cfg_path))
-            self.assertFalse(cfg.options.package_safe)
-            self.assertFalse(cfg.options.macro_safe)
-
-
-    def test_nested_region_contours_are_rejected_for_custom_not_filled(self):
+    def test_nested_region_contours_are_preserved_in_standard_formats(self):
         from gerber_compressor.target_format import (
-            TargetFormatError, rewrite_gerber, validate_target_file,
+            rewrite_gerber, validate_target_file,
         )
         text = (
             "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n"
@@ -284,15 +215,12 @@ class StartupJsonV25Tests(unittest.TestCase):
             d = Path(td)
             inp = d / "hole.gbr"
             inp.write_text(text, encoding="ascii")
-            with self.assertRaises(TargetFormatError) as ctx:
-                rewrite_gerber(str(inp), str(d / "c.gbr"), "custom")
-            self.assertIn("嵌套", str(ctx.exception))
-            x2 = d / "x2.gbr"
-            rewrite_gerber(str(inp), str(x2), "x2")
-            validate_target_file(str(x2), "x2")
-            out = x2.read_text(encoding="utf-8")
-            self.assertGreaterEqual(out.count("D02*"), 2)
-
+            for fmt in ("x1", "x2"):
+                out_path = d / f"{fmt}.gbr"
+                rewrite_gerber(str(inp), str(out_path), fmt)
+                validate_target_file(str(out_path), fmt)
+                out = out_path.read_text(encoding="utf-8")
+                self.assertGreaterEqual(out.count("D02*"), 2)
 
     def test_x2_validator_rejects_mismatched_arc_radius(self):
         from gerber_compressor.validation import (
@@ -319,7 +247,6 @@ class StartupJsonV25Tests(unittest.TestCase):
                 validate_gerber_file(str(bad), strict_profile="x2")
             self.assertIn("半径", str(ctx.exception))
 
-
     def test_cli_log_collision_with_input_is_rejected_without_truncation(self):
         from gerber_compressor.cli import main as cli_main
         with tempfile.TemporaryDirectory() as td:
@@ -332,27 +259,6 @@ class StartupJsonV25Tests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertEqual(inp.read_bytes(), original)
 
-
-    def test_c_apertures_equal_after_six_decimals_are_deduplicated(self):
-        from gerber_compressor.target_format import (
-            rewrite_gerber, validate_custom_rs274x,
-        )
-        text = (
-            "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n"
-            "%ADD10C,0.1000001*%\n%ADD11C,0.1000002*%\n"
-            "D10*\nX0Y0D03*\nD11*\nX100000Y0D03*\nM02*\n"
-        )
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            inp = d / "c.gbr"
-            out = d / "out.gbr"
-            inp.write_text(text, encoding="ascii")
-            rewrite_gerber(str(inp), str(out), "custom")
-            validate_custom_rs274x(str(out))
-            result = out.read_bytes().decode("gbk")
-            self.assertEqual(result.count("C,.100000*%"), 1)
-            self.assertEqual(result.count("D03*"), 2)
-
     def test_full_startup_settings_and_relative_paths(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -364,8 +270,9 @@ class StartupJsonV25Tests(unittest.TestCase):
                 "output": "results/out.gbr",
                 "auto_start": False,
                 "options": {
-                    "output_format": "custom",
+                    "output_format": "x1",
                     "tolerance_um": 0.25,
+                    "no_compress": True,
                     "workers": 2,
                     "memory_limit_gb": 1.5,
                     "chunk_size_mb": 4,
@@ -373,23 +280,20 @@ class StartupJsonV25Tests(unittest.TestCase):
                     "fit_arcs": True,
                     "fit_circles": True,
                     "flash_circles": False,
-                    "package_safe": True,
-                    "macro_safe": False,
                 },
             }), encoding="utf-8")
             cfg = load_startup_config(str(cfg_path))
             self.assertFalse(cfg.auto_start)
-            self.assertTrue(cfg.options.package_safe)
-            self.assertFalse(cfg.options.macro_safe)
+            self.assertEqual(cfg.options.output_format, "x1")
+            self.assertTrue(cfg.options.no_compress)
             self.assertEqual(Path(cfg.output_path), d / "results" / "out.gbr")
             self.assertEqual(cfg.options.tolerance_um, 0.25)
             self.assertEqual(cfg.options.workers, 2)
             self.assertFalse(cfg.options.flash_circles)
 
 
-@unittest.skipIf(QApplication is None, "PyQt5 not installed")
+@unittest.skipIf(QApplication is None, "PyQt5 not available")
 class GuiRunLogV25Tests(unittest.TestCase):
-
     def test_auto_start_false_manual_options_keep_hidden_json_fields(self):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as td:
@@ -404,7 +308,7 @@ class GuiRunLogV25Tests(unittest.TestCase):
                 "max_contour_points": 1234,
                 "verbose": True,
                 "chunk_size_mb": 0.75,
-                "package_group": False,
+                "no_compress": True,
             }), encoding="utf-8")
             with mock.patch.dict(
                 os.environ,
@@ -418,10 +322,11 @@ class GuiRunLogV25Tests(unittest.TestCase):
                     self.assertEqual(opts.max_contour_points, 1234)
                     self.assertTrue(opts.verbose)
                     self.assertAlmostEqual(opts.chunk_size_mb, 0.75)
-                    self.assertFalse(opts.package_group)
+                    self.assertTrue(opts.no_compress)
                 finally:
                     w._run_log.close()
                     w.close()
+                    app.processEvents()
 
     def test_gui_append_log_writes_single_file(self):
         app = QApplication.instance() or QApplication([])
@@ -438,6 +343,7 @@ class GuiRunLogV25Tests(unittest.TestCase):
                 finally:
                     w._run_log.close()
                     w.close()
+                    app.processEvents()
             text = path.read_text(encoding="utf-8")
             self.assertIn("GUI-LOG-MARKER", text)
             self.assertIn("STATUS 启动", text)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -49,10 +50,22 @@ from .autoconfig import (
 from .diagnostics import format_error_report
 from .engine import CompressionEngine, EngineCancelled
 from .hardware import HardwareProfile, detect_hardware
+from .headless import atomic_write_json
 from .inputs import is_gds_input
 from .jobplan import JobPlanError, build_auto_gds_jobs
-from .layer_spec import LayerSpecError, normalize_layer_name, normalize_layer_specs
+from .layer_spec import (
+    LayerSpecError,
+    normalize_layer_specs,
+    validate_output_filename,
+)
 from .model import CompressionResult, Options, Stats, format_duration
+from .platform_utils import (
+    IS_WINDOWS,
+    configure_stdio_utf8,
+    env_flag,
+    open_in_file_manager,
+    software_dir_str,
+)
 from .profiles import DEFAULT_PROFILE_ID, PROFILE_ORDER, PROFILES, get_profile
 from .runlog import RunLog
 
@@ -69,12 +82,7 @@ def _fmt_bytes(n: int) -> str:
 
 def _software_dir() -> str:
     """Directory containing the packaged exe or the source software folder."""
-    try:
-        if getattr(sys, "frozen", False):
-            return os.path.dirname(os.path.abspath(sys.executable))
-        return str(Path(__file__).resolve().parent.parent)
-    except Exception:
-        return os.getcwd()
+    return software_dir_str()
 
 
 def _assets_dir() -> Path:
@@ -140,42 +148,11 @@ def _filename_problem(name: str) -> str:
     return ""
 
 
-def _predicted_converted_path(path: str) -> str:
-    root, ext = os.path.splitext(path)
-    if root.lower().endswith("_compressed"):
-        root = root[: -len("_compressed")]
-    return root + "_converted.gbr"
-
-
-def _strip_gbr_suffix(name: str) -> str:
-    """Return the editable Gerber name without the automatic .gbr suffix."""
-    text = str(name).strip()
-    if text.lower().endswith(".gbr"):
-        text = text[:-4]
-    return text
-
-
-def _display_layer_name(raw: str) -> str:
-    """Best-effort basename/stem for layer names from config values."""
+def _display_layer_filename(raw: str) -> str:
+    """Return the exact basename from a config layer_outputs entry."""
     if not raw:
         return ""
-    base = os.path.basename(str(raw).strip().replace("\\", "/"))
-    return _strip_gbr_suffix(base)
-
-
-def _default_multi_gds_output(path: str, selected) -> str:
-    """Default combined output path for the checked GDS layer names.
-
-    One selected layer keeps the historical target-filename semantics; two or
-    more selected layers produce one combined ``<stem>_compressed.gbr``.
-    """
-    base_dir = os.path.dirname(os.path.abspath(path))
-    stem = Path(path).stem
-    if len(selected) == 1:
-        filename = selected[0][1] + ".gbr"
-    else:
-        filename = stem + "_compressed.gbr"
-    return os.path.abspath(os.path.join(base_dir, filename))
+    return os.path.basename(str(raw).strip().replace("\\", "/"))
 
 
 class LayerScanThread(QThread):
@@ -474,18 +451,32 @@ class MainWindow(QMainWindow):
         self._auto_output = ""
         self._closing = False
         self._cancelling = False
+        self._force_close = False
+        self._exit_code = 0
+        self._status_file: Optional[str] = os.environ.get("PLP_WF_STATUS_FILE", "").strip() or None
+        self._result_file: Optional[str] = os.environ.get("PLP_WF_RESULT_FILE", "").strip() or None
+        self._cancel_file: Optional[str] = os.environ.get("PLP_WF_CANCEL_FILE", "").strip() or None
+        self._cancel_file_triggered = False
+        self._auto_close_on_finish = env_flag("PLP_WF_AUTO_CLOSE_ON_FINISH", False)
+        self._auto_close_on_error = env_flag("PLP_WF_AUTO_CLOSE_ON_ERROR", False)
+        self._workbench_mode = env_flag("DIE_SHIFT_WORKBENCH", False)
+        self._last_wf_status_at = 0.0
         self._profile_disabled_saved: dict[str, bool] = {}
         self._run_started = 0.0
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(250)
         self._elapsed_timer.timeout.connect(self._update_elapsed_timer)
+        self._cancel_timer = QTimer(self)
+        self._cancel_timer.setInterval(250)
+        self._cancel_timer.timeout.connect(self._poll_cancel_file)
         self.last_error_text = ""
         self._layer_thread: Optional[LayerScanThread] = None
         self._layer_pending_path = ""
         self._layer_path = ""
         self._layer_generation = 0
         self._layer_loaded = False
-        self.settings = QSettings("GerberSlim", "GerberSlim")
+        # Avoid touching global QSettings in DieShiftWorkbench parallel runs.
+        self.settings = None if self._workbench_mode else QSettings("GerberSlim", "GerberSlim")
         self._run_log = RunLog()
         self._startup_config_loaded_path: Optional[str] = None
 
@@ -538,7 +529,7 @@ class MainWindow(QMainWindow):
         self.input_edit = QLineEdit()
         self.input_edit.setPlaceholderText("拖入 .gbr / .ger / .gds / .oas 文件，或点击浏览")
         self.output_edit = QLineEdit()
-        self.output_edit.setPlaceholderText("留空自动生成 *_compressed.gbr；GDS/OAS 另存 *_converted.gbr")
+        self.output_edit.setPlaceholderText("留空自动生成输出文件名")
         self.btn_in = QPushButton("浏览…")
         self.btn_out = QPushButton("浏览…")
         self.btn_in.clicked.connect(self._browse_input)
@@ -550,9 +541,9 @@ class MainWindow(QMainWindow):
         fl.addWidget(self.output_edit, 1, 1)
         fl.addWidget(self.btn_out, 1, 2)
 
-        # GDS/OAS layer table (hidden for Gerber input).  Checked rows are
-        # exported together when 多层Gerber is checked (the default), or as
-        # one independent Gerber per row when unchecked.
+        # GDS/OAS layer table (hidden for Gerber input).  Each checked row
+        # outputs one independent single-layer standard Gerber file whose
+        # filename strictly matches column 3.
         self.gds_panel = QWidget()
         gl = QVBoxLayout(self.gds_panel)
         gl.setContentsMargins(0, 2, 0, 0)
@@ -560,15 +551,6 @@ class MainWindow(QMainWindow):
         self.gds_status = QLabel("选择 GDS/OAS 文件后读取层列表…")
         self.gds_status.setObjectName("hint")
         gl.addWidget(self.gds_status)
-        self.chk_multi_layer = QCheckBox("多层Gerber")
-        self.chk_multi_layer.setChecked(True)
-        self.chk_multi_layer.setToolTip(
-            "默认勾选：把选中的 GDS/OAS 层导出到同一个 Gerber 图纸中，"
-            "图层名（%LN）使用表格中的目标 Gerber 名称；"
-            "取消勾选：每个选中层分别输出一个 Gerber 文件。"
-        )
-        self.chk_multi_layer.toggled.connect(self._on_multi_layer_toggled)
-        gl.addWidget(self.chk_multi_layer)
         self.gds_table = QTableWidget(0, 4)
         self.gds_table.setHorizontalHeaderLabels(
             ["转换", "层号", "图形定义数", "目标 Gerber 文件名"]
@@ -578,7 +560,6 @@ class MainWindow(QMainWindow):
         self.gds_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.gds_table.setMinimumHeight(96)
         self.gds_table.setMaximumHeight(210)
-        self.gds_table.itemChanged.connect(self._on_gds_table_item_changed)
         header = self.gds_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
@@ -614,7 +595,7 @@ class MainWindow(QMainWindow):
                 self.format_combo.count() - 1, prof.description, Qt.ToolTipRole
             )
         self.format_combo.setToolTip(
-            "选择目标 Gerber 版本；不兼容的压缩选项会自动禁用。"
+            "选择输出的标准 Gerber 版本（默认 Gerber X1）。"
         )
         self.format_combo.currentIndexChanged.connect(self._update_format_capabilities)
         fmt_row.addWidget(self.format_combo, 1)
@@ -626,7 +607,7 @@ class MainWindow(QMainWindow):
         self.tol_spin.setRange(0.0, 100.0)
         self.tol_spin.setDecimals(3)
         self.tol_spin.setSingleStep(0.01)
-        self.tol_spin.setValue(0.5)
+        self.tol_spin.setValue(0.2)
         self.tol_spin.setSuffix(" µm")
         tol_row.addWidget(self.tol_spin, 1)
         sl.addLayout(tol_row)
@@ -638,9 +619,7 @@ class MainWindow(QMainWindow):
         self.chk_strokes = QCheckBox("胶囊笔画还原为 D 码线")
         self.chk_merged = QCheckBox("合并图形等宽笔画还原")
         self.chk_compat = QCheckBox("兼容模式（慢）")
-        self.chk_package_safe = QCheckBox("封装安全模式（严格/低压缩）")
-        self.chk_macro_safe = QCheckBox("封装图纸禁用逐图形宏（可选）")
-        self.chk_package_group = QCheckBox("重复封装整包宏分组")
+        self.chk_no_compress = QCheckBox("不压缩模式（仅输出压缩前 Gerber）")
         checks = QGridLayout()
         checks.setHorizontalSpacing(14)
         checks.setVerticalSpacing(6)
@@ -651,19 +630,14 @@ class MainWindow(QMainWindow):
         checks.addWidget(self.chk_strokes, 2, 0)
         checks.addWidget(self.chk_merged, 2, 1)
         checks.addWidget(self.chk_compat, 3, 0)
-        checks.addWidget(self.chk_package_safe, 3, 1)
-        checks.addWidget(self.chk_macro_safe, 4, 0)
-        checks.addWidget(self.chk_package_group, 4, 1)
+        checks.addWidget(self.chk_no_compress, 3, 1)
         sl.addLayout(checks)
-        for cb in (self.chk_lines, self.chk_arcs, self.chk_circles, self.chk_flashes,
-                   self.chk_strokes, self.chk_merged, self.chk_compat,
-                   self.chk_package_safe):
-            cb.setChecked(False)
-        self.chk_macro_safe.setChecked(False)
-        self.chk_package_group.setChecked(True)
         for cb in (self.chk_lines, self.chk_arcs, self.chk_circles, self.chk_flashes,
                    self.chk_strokes, self.chk_merged):
             cb.setChecked(True)
+        self.chk_compat.setChecked(False)
+        self.chk_no_compress.setChecked(False)
+        self.chk_no_compress.toggled.connect(self._update_format_capabilities)
         self._option_checkboxes = {
             "simplify_lines": self.chk_lines,
             "fit_arcs": self.chk_arcs,
@@ -680,18 +654,9 @@ class MainWindow(QMainWindow):
             "从整面 Merge 的复杂多边形中提取高收益多段等宽路径；\n"
             "还原结果会逐点校验边界偏差不超过几何容差，超限则保留原始区域"
         )
-        self.chk_package_safe.setToolTip(
-            "默认关闭：保留 V23 的高压缩路径。\n"
-            "开启后每个封装只输出一个复合宏 Flash 或整包 G36，严格保证封装计数，但压缩率较低。"
-        )
-        self.chk_package_group.setToolTip(
-            "默认开启：完整几何复用 ≥3 次且更省字节的 Package_* 封装生成整包复合宏，\n"
-            "每包只输出一条 D03；关闭后完全沿用 V23 逐图形逻辑。"
-        )
-        self.chk_macro_safe.setToolTip(
-            "默认关闭：保持 V23 逐图形压缩率（重复封装仍会整包宏分组）。\n"
-            "开启后在含 Package_* 的图纸中禁用逐图形宏化，保留 C 闪光/G36，\n"
-            "可降低封装计数风险，但矩形类图纸可能变大。"
+        self.chk_no_compress.setToolTip(
+            "默认关闭：仅输出压缩后的标准 Gerber，不保存压缩前图纸。\n"
+            "开启后：跳过几何压缩，仅输出压缩前的原始标准 Gerber 图纸。"
         )
 
 
@@ -847,12 +812,22 @@ class MainWindow(QMainWindow):
 
     def _apply_style(self) -> None:
         assets = _assets_dir().as_posix()
+        ui_fonts = (
+            '"Microsoft YaHei UI", "Segoe UI", "Noto Sans CJK SC", sans-serif'
+            if IS_WINDOWS
+            else '"Noto Sans CJK SC", "WenQuanYi Micro Hei", "PingFang SC", "DejaVu Sans", sans-serif'
+        )
+        mono_fonts = (
+            '"Cascadia Mono", "Consolas", "DejaVu Sans Mono", monospace'
+            if IS_WINDOWS
+            else '"DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", monospace'
+        )
         self.setStyleSheet(
             """
             QMainWindow, QWidget {
                 background: #ffffff;
                 color: #203040;
-                font-family: "Microsoft YaHei UI", "Noto Sans CJK SC", "Segoe UI", sans-serif;
+                font-family: __UI_FONTS__;
                 font-size: 9pt;
             }
             QScrollArea#mainScroll { background: #ffffff; border: none; }
@@ -927,14 +902,17 @@ class MainWindow(QMainWindow):
             QProgressBar::chunk { background: #2f7fb5; border-radius: 2px; }
             QPlainTextEdit#logView {
                 background: #fbfcfd; border: 1px solid #d8e0e8; border-radius: 4px;
-                color: #3a4d60; font-family: "Cascadia Mono", "Consolas", "DejaVu Sans Mono", monospace;
+                color: #3a4d60; font-family: __MONO_FONTS__;
                 font-size: 8pt;
             }
             QScrollBar:vertical { background: #f1f4f7; width: 10px; margin: 0; }
             QScrollBar::handle:vertical { background: #b8c6d4; min-height: 30px; border-radius: 4px; }
             QScrollBar::handle:vertical:hover { background: #9fb1c2; }
             QToolTip { background: #ffffff; color: #203040; border: 1px solid #b9c8d6; padding: 4px; }
-            """.replace("__ASSETS__", assets)
+            """
+            .replace("__ASSETS__", assets)
+            .replace("__UI_FONTS__", ui_fonts)
+            .replace("__MONO_FONTS__", mono_fonts)
         )
 
     def _apply_hardware_defaults(self) -> None:
@@ -974,8 +952,20 @@ class MainWindow(QMainWindow):
             return
         disabled = set(prof.disabled_options)
         busy = hasattr(self, "start_btn") and not self.start_btn.isEnabled()
+        no_compress = (
+            hasattr(self, "chk_no_compress")
+            and self.chk_no_compress.isChecked()
+        )
+        if hasattr(self, "tol_spin"):
+            self.tol_spin.setEnabled(not busy and not no_compress)
+        if hasattr(self, "chk_compat"):
+            self.chk_compat.setEnabled(not busy and not no_compress)
+        if hasattr(self, "start_btn"):
+            self.start_btn.setText(
+                "开始转换（不压缩）" if no_compress else "开始压缩"
+            )
         for opt, cb in getattr(self, "_option_checkboxes", {}).items():
-            if busy:
+            if busy or no_compress:
                 cb.setEnabled(False)
                 continue
             if opt in disabled:
@@ -1012,11 +1002,28 @@ class MainWindow(QMainWindow):
         """
         path = self._startup_config_path
         if path is None:
+            for env_name in ("PLP_WF_STARTUP_CONFIG", "GERBERSLIM_CONFIG_PATH"):
+                cand = os.environ.get(env_name, "").strip()
+                if cand:
+                    path = os.path.abspath(os.path.expanduser(os.path.expandvars(cand)))
+                    break
+        if path is None:
             try:
                 path = find_startup_config(_software_dir())
             except Exception:
                 path = None
+        if path is None:
+            job_dir = os.environ.get("PLP_WF_JOB_DIR", "").strip()
+            if job_dir:
+                try:
+                    path = find_startup_config(
+                        os.path.abspath(os.path.expanduser(os.path.expandvars(job_dir)))
+                    )
+                except Exception:
+                    path = None
         if not path:
+            if self._cancel_file:
+                self._cancel_timer.start()
             return
         self._startup_config_loaded_path = path
         try:
@@ -1029,20 +1036,99 @@ class MainWindow(QMainWindow):
                 )
             except Exception:
                 pass
+            if self._auto_close_on_error:
+                self._write_wf_status("failed", 0, str(exc), force=True)
+                self._write_wf_result(False, "failed", [], [str(exc)])
+                self._exit_code = 2
+                self._force_close = True
+                QTimer.singleShot(0, self.close)
             return
         self._auto_config = cfg
         self._auto_start_pending = bool(cfg.auto_start)
+        if cfg.status_file:
+            self._status_file = cfg.status_file
+        if cfg.result_file:
+            self._result_file = cfg.result_file
+        if cfg.cancel_file:
+            self._cancel_file = cfg.cancel_file
+        self._auto_close_on_finish = bool(cfg.auto_close_on_finish or self._auto_close_on_finish)
+        self._auto_close_on_error = bool(cfg.auto_close_on_error or self._auto_close_on_error)
+        self._workbench_mode = bool(cfg.workbench_mode or self._workbench_mode)
+        if self._cancel_file:
+            self._cancel_timer.start()
         self._append_log(f"加载启动配置：{cfg.config_path}")
         meta_summary = cfg.metadata_summary_text()
         if meta_summary:
             self._append_log(meta_summary)
         self._auto_options_input = cfg.input_path
+        # Refresh hardware profile so startup JSON workers / memory_mb caps
+        # take effect in auto hardware labels and engine execution.
+        self.hw = detect_hardware(config_path=cfg.config_path)
+        self._refresh_hardware_labels()
         self._apply_auto_config_to_ui(cfg)
+
+    def _write_wf_status(
+        self, state: str, progress: int, message: str, *, force: bool = False
+    ) -> None:
+        if not self._status_file:
+            return
+        now = time.monotonic()
+        if not force and state == "running" and now - self._last_wf_status_at < 0.25:
+            return
+        self._last_wf_status_at = now
+        atomic_write_json(
+            self._status_file,
+            {
+                "state": str(state),
+                "progress": max(0, min(100, int(progress))),
+                "message": str(message or ""),
+            },
+        )
+
+    def _write_wf_result(
+        self, ok: bool, state: str, outputs: list[str], errors: list[str]
+    ) -> None:
+        if not self._result_file:
+            return
+        atomic_write_json(
+            self._result_file,
+            {
+                "ok": bool(ok),
+                "state": str(state),
+                "outputs": [str(x) for x in outputs if x],
+                "errors": [str(x) for x in errors if x],
+            },
+        )
+
+    def _poll_cancel_file(self) -> None:
+        if not self._cancel_file or self._cancel_file_triggered:
+            return
+        try:
+            if not os.path.exists(self._cancel_file):
+                return
+        except OSError:
+            return
+        self._cancel_file_triggered = True
+        self._cancel_timer.stop()
+        self._append_log(f"检测到协同取消文件：{self._cancel_file}，正在中止任务…")
+        self._force_close = True
+        self._exit_code = 130
+        if self.thread is not None and self.thread.isRunning():
+            self._cancel()
+        elif self._layer_thread is not None and self._layer_thread.isRunning():
+            self.close()
+        else:
+            self._write_wf_status("cancelled", 0, "已取消（检测到取消文件）", force=True)
+            self._write_wf_result(False, "failed", [], ["已取消（检测到取消文件）"])
+            self.close()
 
     def _open_run_log(self) -> None:
         protected = [
             self._startup_config_path,
             self._startup_config_loaded_path,
+            self._status_file,
+            self._result_file,
+            self._cancel_file,
             self.input_edit.text().strip(),
             self.output_edit.text().strip(),
         ]
@@ -1051,17 +1137,14 @@ class MainWindow(QMainWindow):
             protected.extend([
                 cfg.config_path, cfg.input_path, cfg.output_path,
                 cfg.output_dir, cfg.log_file, cfg.status_file,
-                cfg.result_file,
+                cfg.result_file, cfg.cancel_file,
             ])
         for raw in list(protected):
             if not raw:
                 continue
             path = os.path.abspath(str(raw))
             root, ext = os.path.splitext(path)
-            protected.extend([
-                root + "_converted.gbr",
-                root + "_compressed" + (ext or ".gbr"),
-            ])
+            protected.append(root + "_compressed" + (ext or ".gbr"))
         self._run_log.update_protected(protected)
         self._run_log.open()
 
@@ -1081,7 +1164,6 @@ class MainWindow(QMainWindow):
     def _apply_auto_config_to_ui(self, cfg: AutoConfig) -> None:
         opts = cfg.options
         self._auto_options = opts
-        self.chk_multi_layer.setChecked(bool(cfg.multi_layer))
         # Format first: capability rules are derived from the selected profile.
         self._set_combo(self.format_combo, opts.output_format)
         self._update_format_capabilities()
@@ -1097,11 +1179,7 @@ class MainWindow(QMainWindow):
         self.chk_strokes.setChecked(bool(opts.recover_capsules))
         self.chk_merged.setChecked(bool(opts.recover_merged_strokes))
         self.chk_compat.setChecked(not bool(opts.fast_mode))
-        self.chk_package_safe.setChecked(bool(getattr(opts, "package_safe", False)))
-        self.chk_macro_safe.setChecked(bool(getattr(opts, "macro_safe", False)))
-        self.chk_package_group.setChecked(
-            bool(getattr(opts, "package_group", True))
-        )
+        self.chk_no_compress.setChecked(bool(getattr(opts, "no_compress", False)))
         self._profile_disabled_saved.clear()
         self._update_format_capabilities()
         self._set_combo_arbitrary(
@@ -1132,64 +1210,10 @@ class MainWindow(QMainWindow):
             if cfg.auto_start:
                 QTimer.singleShot(0, self._start_auto_if_ready)
         else:
-            if cfg.output_path:
-                self.output_edit.setText(cfg.output_path)
-                self._auto_output = ""
             if self._layer_loaded:
                 self._apply_auto_layers_to_table(cfg)
                 if cfg.auto_start:
                     QTimer.singleShot(0, self._start_auto_if_ready)
-
-    def _sync_auto_gds_output_display(self, cfg: AutoConfig) -> None:
-        if not cfg.multi_layer:
-            return
-        inp = cfg.input_path
-        base_input_dir = os.path.dirname(os.path.abspath(inp))
-        stem = Path(inp).stem
-
-        def resolve_raw(raw: str) -> str:
-            expanded = os.path.expanduser(os.path.expandvars(str(raw)))
-            if os.path.isabs(expanded):
-                return os.path.normpath(expanded)
-            if cfg.output_dir is not None:
-                return os.path.normpath(os.path.join(cfg.output_dir, expanded))
-            if os.path.dirname(expanded):
-                return os.path.normpath(os.path.join(cfg.base_dir, expanded))
-            return os.path.normpath(os.path.join(base_input_dir, expanded))
-
-        if cfg.output_path:
-            target = os.path.normpath(cfg.output_path)
-        else:
-            if cfg.layers is not None:
-                layers = list(cfg.layers)
-            else:
-                layers = []
-                for row in range(self.gds_table.rowCount()):
-                    item = self.gds_table.item(row, 1)
-                    if item is not None:
-                        try:
-                            layers.append(int(item.text()))
-                        except ValueError:
-                            pass
-            if len(layers) == 1:
-                layer = layers[0]
-                raw = cfg.layer_outputs.get(layer)
-                if raw:
-                    target = resolve_raw(raw)
-                else:
-                    target = os.path.join(
-                        cfg.output_dir or base_input_dir,
-                        f"{stem}_L{layer}.gbr",
-                    )
-            else:
-                target = os.path.join(
-                    cfg.output_dir or base_input_dir,
-                    f"{stem}_compressed.gbr",
-                )
-        if not os.path.splitext(target)[1]:
-            target += ".gbr"
-        self.output_edit.setText(os.path.normpath(target))
-        self._auto_output = ""
 
     def _apply_auto_layers_to_table(self, cfg: AutoConfig) -> None:
         if self.gds_table.rowCount() == 0:
@@ -1213,14 +1237,9 @@ class MainWindow(QMainWindow):
             rows.append((layer, edit))
             if edit is not None and layer in cfg.layer_outputs:
                 raw = cfg.layer_outputs[layer]
-                # Cell shows only the name (no .gbr suffix); absolute/custom
-                # directories are resolved by the auto job builder below.
-                display = _display_layer_name(raw)
+                display = _display_layer_filename(raw)
                 if display:
                     edit.setText(display)
-        # Optional Layer Definition metadata: when `layers` was not given
-        # explicitly, show the assigned layer names and role/compensation info
-        # in the layer table without overriding explicit layer_outputs.
         meta_names = (
             cfg.default_layer_names([layer for layer, _ in rows])
             if cfg.layers is None else {}
@@ -1229,7 +1248,7 @@ class MainWindow(QMainWindow):
         for layer, edit in rows:
             if layer in cfg.layer_outputs:
                 raw = cfg.layer_outputs[layer]
-                display = _display_layer_name(raw)
+                display = _display_layer_filename(raw)
                 if display:
                     used.add(display.casefold())
         for layer, edit in rows:
@@ -1238,19 +1257,23 @@ class MainWindow(QMainWindow):
             tip = cfg.layer_tooltip(layer)
             if tip:
                 base_tip = (
-                    "该层的目标 Gerber 名称（不含 .gbr，输出时自动补后缀）；"
-                    "多层Gerber 勾选时作为合并图纸中的图层名，取消勾选时作为单独输出文件名"
+                    "该层的目标 Gerber 文件名（严格按此处填写的文件名输出，"
+                    "不自动添加或修改后缀）"
                 )
                 edit.setToolTip(base_tip + "\n" + tip)
             if cfg.layers is None and layer not in cfg.layer_outputs:
                 candidate = meta_names.get(layer)
-                if candidate and candidate.casefold() not in used:
-                    edit.setText(candidate)
-                    used.add(candidate.casefold())
+                if candidate:
+                    fname = (
+                        candidate if os.path.splitext(candidate)[1]
+                        else candidate + ".gbr"
+                    )
+                    if fname.casefold() not in used:
+                        edit.setText(fname)
+                        used.add(fname.casefold())
         meta_summary = cfg.metadata_summary_text()
         if meta_summary and hasattr(self, "gds_status"):
             self.gds_status.setToolTip(meta_summary)
-        self._sync_auto_gds_output_display(cfg)
         self._auto_layers_ready = True
 
     def _start_auto_if_ready(self) -> None:
@@ -1268,6 +1291,12 @@ class MainWindow(QMainWindow):
         self._append_log("自动配置：" + message)
         self.engine_label.setText("自动配置失败（详见日志）")
         self.engine_label.setToolTip(message)
+        self._exit_code = 1
+        self._write_wf_status("failed", 0, message, force=True)
+        self._write_wf_result(False, "failed", [], [message])
+        if self._auto_close_on_error:
+            self._force_close = True
+            QTimer.singleShot(0, self.close)
 
     def _build_auto_gds_jobs(self, cfg: AutoConfig, options: Options, inp: str):
         if not self._layer_loaded or self.gds_table.rowCount() == 0:
@@ -1288,8 +1317,41 @@ class MainWindow(QMainWindow):
             self._auto_log_error(str(exc))
             return None
 
+    def _should_persist_settings(self) -> bool:
+        """Return False in DieShiftWorkbench or startup-JSON-driven runs.
+
+        Multi-workspace parallel runs must never write back to global
+        QSettings("GerberSlim", "GerberSlim"), preventing concurrent instances
+        from overwriting each other's preferences.
+        """
+        if self._workbench_mode or env_flag("DIE_SHIFT_WORKBENCH", False):
+            return False
+        if self._auto_config is not None or self._startup_config_loaded_path:
+            return False
+        if self._startup_config_path:
+            return False
+        if self._auto_mode:
+            return False
+        return self.settings is not None
+
     def _load_settings(self) -> None:
-        tol = self.settings.value("tolerance_v2", 0.5, type=float)
+        if self.settings is None:
+            self.tol_spin.setValue(0.2)
+            self.chk_lines.setChecked(True)
+            self.chk_arcs.setChecked(True)
+            self.chk_circles.setChecked(True)
+            self.chk_flashes.setChecked(True)
+            self.chk_strokes.setChecked(True)
+            self.chk_merged.setChecked(True)
+            self.chk_compat.setChecked(False)
+            self.chk_no_compress.setChecked(False)
+            self._set_combo(self.format_combo, DEFAULT_PROFILE_ID)
+            self._update_format_capabilities()
+            self._set_combo(self.workers_combo, 0)
+            self._set_combo(self.mem_combo, 0)
+            self._set_combo(self.chunk_combo, 0)
+            return
+        tol = self.settings.value("tolerance_v3", 0.2, type=float)
         self.tol_spin.setValue(float(tol))
         self.chk_lines.setChecked(self.settings.value("lines", True, type=bool))
         self.chk_arcs.setChecked(self.settings.value("arcs", True, type=bool))
@@ -1298,14 +1360,8 @@ class MainWindow(QMainWindow):
         self.chk_strokes.setChecked(self.settings.value("strokes", True, type=bool))
         self.chk_merged.setChecked(self.settings.value("merged_strokes", True, type=bool))
         self.chk_compat.setChecked(self.settings.value("compat", False, type=bool))
-        self.chk_package_safe.setChecked(
-            self.settings.value("package_safe", False, type=bool)
-        )
-        self.chk_macro_safe.setChecked(
-            self.settings.value("macro_safe", False, type=bool)
-        )
-        self.chk_package_group.setChecked(
-            self.settings.value("package_group", True, type=bool)
+        self.chk_no_compress.setChecked(
+            self.settings.value("no_compress", False, type=bool)
         )
         fmt = self.settings.value("output_format", DEFAULT_PROFILE_ID, type=str)
         if fmt not in PROFILES:
@@ -1317,7 +1373,9 @@ class MainWindow(QMainWindow):
         self._set_combo(self.chunk_combo, self.settings.value("chunk", 0, type=int))
 
     def _save_settings(self) -> None:
-        self.settings.setValue("tolerance_v2", self.tol_spin.value())
+        if self.settings is None or not self._should_persist_settings():
+            return
+        self.settings.setValue("tolerance_v3", self.tol_spin.value())
         self.settings.setValue("lines", self.chk_lines.isChecked())
         self.settings.setValue("arcs", self.chk_arcs.isChecked())
         self.settings.setValue("circles", self.chk_circles.isChecked())
@@ -1325,11 +1383,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("strokes", self.chk_strokes.isChecked())
         self.settings.setValue("merged_strokes", self.chk_merged.isChecked())
         self.settings.setValue("compat", self.chk_compat.isChecked())
-        self.settings.setValue("package_safe", self.chk_package_safe.isChecked())
-        self.settings.setValue("macro_safe", self.chk_macro_safe.isChecked())
-        self.settings.setValue(
-            "package_group", self.chk_package_group.isChecked()
-        )
+        self.settings.setValue("no_compress", self.chk_no_compress.isChecked())
         self.settings.setValue("output_format", self._format_profile_id())
         self.settings.setValue("workers", self.workers_combo.currentData())
         self.settings.setValue("memory", self.mem_combo.currentData())
@@ -1341,8 +1395,10 @@ class MainWindow(QMainWindow):
     def _browse_input(self) -> None:
         if self.thread is not None and self.thread.isRunning():
             return
+        wf_in = os.environ.get("PLP_WF_INPUT_DIR", "").strip()
+        start_dir = wf_in if (wf_in and os.path.isdir(wf_in)) else _software_dir()
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择输入文件", _software_dir(),
+            self, "选择输入文件", start_dir,
             "Gerber / GDS / OAS (*.gbr *.ger *.art *.pho *.gtl *.gbl *.gko *.gts *.gbs *.gds *.gds2 *.gdsii *.oas *.oasis);;所有文件 (*)",
         )
         if path:
@@ -1350,7 +1406,8 @@ class MainWindow(QMainWindow):
             self._on_input_changed()
 
     def _browse_output(self) -> None:
-        start_dir = _software_dir()
+        wf_out = os.environ.get("PLP_WF_OUTPUT_DIR", "").strip()
+        start_dir = wf_out if (wf_out and os.path.isdir(wf_out)) else _software_dir()
         path, _ = QFileDialog.getSaveFileName(
             self, "选择输出文件", start_dir,
             "Gerber (*.gbr *.ger);;所有文件 (*)",
@@ -1433,10 +1490,10 @@ class MainWindow(QMainWindow):
             layer_item.setFlags(Qt.ItemIsEnabled)
             count_item = QTableWidgetItem(f"{count:,}")
             count_item.setFlags(Qt.ItemIsEnabled)
-            edit = QLineEdit(f"{stem}_L{layer}")
+            edit = QLineEdit(f"{stem}_L{layer}.gbr")
             edit.setToolTip(
-                "该层的目标 Gerber 名称（不含 .gbr，输出时自动补后缀）；"
-                "多层Gerber 勾选时作为合并图纸中的图层名，取消勾选时作为单独输出文件名"
+                "该层的目标 Gerber 文件名（严格按此处填写的文件名输出，"
+                "不自动添加或修改后缀）"
             )
             edit.editingFinished.connect(
                 lambda e=edit: self._normalize_gds_layer_edit(e)
@@ -1452,7 +1509,6 @@ class MainWindow(QMainWindow):
             self._apply_auto_layers_to_table(self._auto_config)
             if self._auto_config.auto_start:
                 QTimer.singleShot(0, self._start_auto_if_ready)
-        self._refresh_gds_output_default()
 
     def _on_layers_failed(self, path: str, gen: int, message: str) -> None:
         if gen != self._layer_generation or path != self._layer_path:
@@ -1463,82 +1519,21 @@ class MainWindow(QMainWindow):
         if self._auto_config is not None and os.path.abspath(path) == os.path.abspath(self._auto_config.input_path):
             self._auto_log_error("读取 GDS/OAS 层列表失败：" + message)
 
-    def _on_gds_table_item_changed(self, item) -> None:
-        if (item is not None and item.column() == 0
-                and getattr(self, "_layer_loaded", False)):
-            self._refresh_gds_output_default()
-
     def _normalize_gds_layer_edit(self, edit) -> None:
         if edit is None:
             return
-        raw = edit.text().strip()
-        stripped = _strip_gbr_suffix(raw)
-        if stripped != edit.text():
-            edit.setText(stripped)
-        self._refresh_gds_output_default()
-
-    def _checked_gds_entries(self) -> list[tuple[int, str]]:
-        """Return checked rows with normalized names, skipping invalid ones."""
-        entries: list[tuple[int, str]] = []
-        for row in range(self.gds_table.rowCount()):
-            chk = self.gds_table.item(row, 0)
-            if chk is None or chk.checkState() != Qt.Checked:
-                continue
-            layer_item = self.gds_table.item(row, 1)
-            if layer_item is None:
-                continue
-            try:
-                layer = int(layer_item.text())
-            except ValueError:
-                continue
-            edit = self.gds_table.cellWidget(row, 3)
-            raw = edit.text().strip() if edit is not None else ""
-            try:
-                name = normalize_layer_name(raw)
-            except LayerSpecError:
-                return []
-            entries.append((layer, name))
-        return entries
-
-    def _refresh_gds_output_default(self) -> None:
-        if not self.chk_multi_layer.isChecked():
-            return
-        path = self.input_edit.text().strip() or self._layer_path
-        if not path or not is_gds_input(path):
-            return
-        checked = self._checked_gds_entries()
-        default = _default_multi_gds_output(path, checked)
-        current = self.output_edit.text().strip()
-        old_default = getattr(self, "_auto_output", "")
-        if not current or current == old_default:
-            self._auto_output = default
-            self.output_edit.setText(default)
+        trimmed = edit.text().strip()
+        if trimmed != edit.text():
+            edit.setText(trimmed)
 
     def _update_gds_status(self) -> None:
         if not getattr(self, "_layer_loaded", False):
             return
         n = self.gds_table.rowCount()
-        if self.chk_multi_layer.isChecked():
-            self.gds_status.setText(
-                f"共 {n} 层；勾选要转换的层，将按目标名称合并导出到同一个 Gerber 图纸中。"
-            )
-        else:
-            self.gds_status.setText(
-                f"共 {n} 层；勾选要转换的层，每层输出一个 Gerber 文件。"
-            )
-
-    def _on_multi_layer_toggled(self, checked: bool) -> None:
-        path = self.input_edit.text().strip()
-        if not path or not is_gds_input(path):
-            self._update_gds_status()
-            return
-        for widget in (self.lab_out, self.output_edit, self.btn_out):
-            widget.setVisible(bool(checked))
-        if checked:
-            self._refresh_gds_output_default()
-        # Keep user-entered output paths across mode toggles; the hidden field
-        # is simply ignored when unchecked.
-        self._update_gds_status()
+        self.gds_status.setText(
+            f"共 {n} 层；勾选要转换的层，每层分别输出一个独立 Gerber 图纸"
+            "（文件名严格按表格设置输出，不自动添加后缀）。"
+        )
 
     def _on_input_changed(self) -> None:
         if self.thread is not None and self.thread.isRunning():
@@ -1549,19 +1544,9 @@ class MainWindow(QMainWindow):
         size = os.path.getsize(path)
         is_gds = is_gds_input(path)
         if is_gds:
-            multi = self.chk_multi_layer.isChecked()
             for widget in (self.lab_out, self.output_edit, self.btn_out):
-                widget.setVisible(multi)
+                widget.setVisible(False)
             self.gds_panel.setVisible(True)
-            base_dir = os.path.dirname(os.path.abspath(path))
-            default = os.path.abspath(os.path.join(
-                base_dir, Path(path).stem + "_compressed.gbr"
-            ))
-            old_auto = self._auto_output
-            current = self.output_edit.text().strip()
-            self._auto_output = default
-            if not current or current == old_auto:
-                self.output_edit.setText(default)
             self._start_layer_scan(path)
         else:
             for widget in (self.lab_out, self.output_edit, self.btn_out):
@@ -1575,7 +1560,8 @@ class MainWindow(QMainWindow):
             self._layer_loaded = False
             self._clear_library_cache(blocking=False)
             stem, ext = os.path.splitext(path)
-            auto = stem + "_compressed" + (ext or ".gbr")
+            suffix = "_uncompressed" if self.chk_no_compress.isChecked() else "_compressed"
+            auto = stem + suffix + (ext or ".gbr")
             if not self.output_edit.text().strip() or self.output_edit.text().strip() == self._auto_output:
                 self._auto_output = auto
                 self.output_edit.setText(auto)
@@ -1586,6 +1572,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "层列表未就绪", "请等待 GDS/OAS 层列表读取完成。")
             return None
         base_dir = os.path.dirname(os.path.abspath(inp))
+        if (self._auto_config is not None
+                and self._auto_config.output_dir
+                and os.path.abspath(self._auto_config.input_path) == os.path.abspath(inp)):
+            base_dir = self._auto_config.output_dir
         if (not self._layer_path
                 or os.path.abspath(self._layer_path) != os.path.abspath(inp)):
             QMessageBox.warning(
@@ -1606,17 +1596,17 @@ class MainWindow(QMainWindow):
             raw = edit.text().strip() if edit is not None else ""
             if not raw:
                 QMessageBox.warning(
-                    self, "缺少目标名称", f"第 {layer} 层没有设置目标 Gerber 名称。"
+                    self, "缺少目标文件名", f"第 {layer} 层没有设置目标 Gerber 文件名。"
                 )
                 return None
             try:
-                name = normalize_layer_name(raw)
+                filename = validate_output_filename(raw)
             except LayerSpecError as exc:
                 QMessageBox.warning(self, "文件名无效", f"第 {layer} 层：{exc}")
                 return None
-            if edit is not None and edit.text() != name:
-                edit.setText(name)
-            selected.append((layer, name))
+            if edit is not None and edit.text() != filename:
+                edit.setText(filename)
+            selected.append((layer, filename))
         if not selected:
             QMessageBox.warning(self, "未选择层", "请至少勾选一个要转换的 GDS/OAS 层。")
             return None
@@ -1628,76 +1618,25 @@ class MainWindow(QMainWindow):
         reserved: dict[str, str] = {
             os.path.abspath(inp).casefold(): "输入文件"
         }
-        multi = self.chk_multi_layer.isChecked()
-        if multi:
-            if len(selected) > 1 and get_profile(options.output_format).id != "custom":
-                QMessageBox.warning(
-                    self, "输出格式不支持",
-                    "多个图层合并到同一个 Gerber 仅支持自定义RS-274X 输出格式。\n"
-                    "请取消勾选「多层Gerber」分别输出，或选择自定义RS-274X。",
-                )
-                return None
-            out_text = self.output_edit.text().strip()
-            if out_text:
-                expanded = os.path.expanduser(os.path.expandvars(out_text))
-                target = os.path.abspath(
-                    expanded if os.path.isabs(expanded)
-                    else os.path.join(base_dir, expanded)
-                )
-            else:
-                target = _default_multi_gds_output(inp, selected)
-            if not os.path.splitext(target)[1]:
-                target += ".gbr"
+        jobs = []
+        for layer, filename in selected:
+            # Strictly use the exact filename from the table without adding
+            # or modifying any suffix.
+            target = os.path.abspath(os.path.join(base_dir, filename))
             key = target.casefold()
             if key in reserved:
                 QMessageBox.critical(
                     self, "路径冲突",
-                    f"多层 Gerber 输出文件不能覆盖{reserved[key]}：\n{target}",
+                    f"层 {layer} 的目标文件与{reserved[key]}冲突：\n{target}",
                 )
                 return None
-            converted = os.path.abspath(_predicted_converted_path(target)).casefold()
-            if converted in reserved:
-                QMessageBox.critical(
-                    self, "路径冲突",
-                    f"多层 Gerber 转换中间文件与{reserved[converted]}冲突：\n{converted}",
-                )
-                return None
-            jobs = [(
-                inp, target,
-                replace(
-                    options,
-                    gds_layers=",".join(str(layer) for layer, _ in selected),
-                    gds_layer_names=tuple(selected),
-                ),
-                None,
-            )]
-        else:
-            jobs = []
-            for layer, name in selected:
-                target = os.path.abspath(os.path.join(base_dir, name + ".gbr"))
-                key = target.casefold()
-                if key in reserved:
-                    QMessageBox.critical(
-                        self, "路径冲突",
-                        f"层 {layer} 的目标文件与{reserved[key]}或其它层的转换文件冲突：\n{target}",
-                    )
-                    return None
-                converted = os.path.abspath(_predicted_converted_path(target)).casefold()
-                if converted in reserved:
-                    QMessageBox.critical(
-                        self, "路径冲突",
-                        f"层 {layer} 的转换中间文件与{reserved[converted]}或其它层输出冲突：\n{converted}",
-                    )
-                    return None
-                reserved[key] = f"层 {layer} 输出"
-                if converted != key:
-                    reserved[converted] = f"层 {layer} 转换文件"
-                jobs.append((inp, target, replace(options, gds_layers=str(layer)), layer))
-            if len(jobs) > 1:
-                jobs = [
-                    (a, target, replace(jopt, keep_gds_library=True), layer)
-                    for a, target, jopt, layer in jobs
-                ]
+            reserved[key] = f"层 {layer} 输出"
+            jobs.append((inp, target, replace(options, gds_layers=str(layer)), layer))
+        if len(jobs) > 1:
+            jobs = [
+                (a, target, replace(jopt, keep_gds_library=True), layer)
+                for a, target, jopt, layer in jobs
+            ]
         existing = [job[1] for job in jobs if os.path.exists(job[1])]
         if existing:
             listing = "\n".join(existing[:8])
@@ -1721,7 +1660,8 @@ class MainWindow(QMainWindow):
         if inp:
             stem, ext = os.path.splitext(inp)
             out_ext = ".gbr" if is_gds_input(inp) else (ext or ".gbr")
-            return stem + "_compressed" + out_ext
+            suffix = "_uncompressed" if self.chk_no_compress.isChecked() else "_compressed"
+            return stem + suffix + out_ext
         return ""
 
     def _current_options(self) -> Options:
@@ -1745,17 +1685,15 @@ class MainWindow(QMainWindow):
             memory_limit_gb=float(self.mem_combo.currentData()),
             chunk_size_mb=chunk_value,
             output_format=self._format_profile_id(),
+            no_compress=self.chk_no_compress.isChecked(),
             fast_mode=not self.chk_compat.isChecked(),
-            package_safe=self.chk_package_safe.isChecked(),
-            macro_safe=self.chk_macro_safe.isChecked(),
-            package_group=self.chk_package_group.isChecked(),
         )
         current_input = os.path.abspath(self.input_edit.text().strip()) if self.input_edit.text().strip() else ""
         base = self._auto_options
         if (base is not None and self._auto_options_input
                 and current_input == os.path.abspath(self._auto_options_input)):
             # Preserve configured fields that have no visible widget
-            # (max_contour_points, verbose, package_group, overwrite, ...).
+            # (max_contour_points, verbose, overwrite, ...).
             return replace(base, **values)
         return Options(**values)
 
@@ -1873,22 +1811,17 @@ class MainWindow(QMainWindow):
         self._append_log("")
         self._append_log(f"开始处理：{inp}")
         if is_gds:
-            if (len(jobs) == 1 and jobs[0][3] is None
-                    and getattr(jobs[0][2], "gds_layer_names", ())):
-                mapping = jobs[0][2].gds_layer_names
-                self._append_log(
-                    f"多层 Gerber：选中 {len(mapping)} 层，合并输出到同一个 Gerber：{out}"
-                )
-                for layer, layer_name in mapping:
-                    self._append_log(f"层 {layer} → 图层名 {layer_name}")
-            else:
-                self._append_log(f"选中 {len(jobs)} 层，将输出 {len(jobs)} 个 Gerber 文件")
-                for _, target, _, layer in jobs:
-                    self._append_log(f"层 {layer} → {target}")
+            self._append_log(f"选中 {len(jobs)} 层，将输出 {len(jobs)} 个独立单层 Gerber 文件")
+            for _, target, _, layer in jobs:
+                self._append_log(f"层 {layer} → {target}")
         else:
             self._append_log(f"输出：{out}")
-        self._append_log(f"输出 Gerber 版本：{get_profile(self._format_profile_id()).label}")
+        self._append_log(
+            f"输出 Gerber 版本：{get_profile(self._format_profile_id()).label}"
+            + (" · 不压缩模式" if options.no_compress else "")
+        )
         self._run_log.status("运行中", f"输入 {inp} · 输出 {out}")
+        self._write_wf_status("running", 0, "启动", force=True)
         if auto:
             self._append_log(
                 "自动配置模式：已按启动 JSON 配置提交压缩任务"
@@ -1932,7 +1865,10 @@ class MainWindow(QMainWindow):
 
     def _open_output(self) -> None:
         if self.last_output and os.path.exists(self.last_output):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(os.path.abspath(self.last_output))))
+            if not open_in_file_manager(self.last_output) and IS_WINDOWS:
+                QDesktopServices.openUrl(
+                    QUrl.fromLocalFile(os.path.dirname(os.path.abspath(self.last_output)))
+                )
 
     def _set_busy(self, busy: bool) -> None:
         self.start_btn.setEnabled(not busy)
@@ -1946,8 +1882,7 @@ class MainWindow(QMainWindow):
             self.workers_combo, self.mem_combo, self.chunk_combo,
             self.chk_lines, self.chk_arcs, self.chk_circles, self.chk_flashes,
             self.chk_strokes, self.chk_merged, self.chk_compat,
-            self.chk_package_safe, self.chk_macro_safe,
-            self.chk_package_group,
+            self.chk_no_compress,
         ):
             w.setEnabled(not busy)
         if not busy:
@@ -2077,6 +2012,11 @@ class MainWindow(QMainWindow):
                 self.engine_label.setToolTip("")
         pct = min(100.0, done * 100.0 / total)
         self.progress.setValue(int(pct * 10))
+        self._write_wf_status(
+            "running",
+            min(99, int(round(pct))),
+            self.engine_label.text(),
+        )
         if self._run_started:
             elapsed = max(0.0, time.monotonic() - self._run_started)
             self.card_time.set_value(format_duration(elapsed))
@@ -2175,8 +2115,6 @@ class MainWindow(QMainWindow):
                     f"层 {layer} 完成：{_fmt_bytes(r.input_size)} → "
                     f"{_fmt_bytes(r.output_size)}，输出 {r.output_path}"
                 )
-                if r.converted_path:
-                    self._append_log(f"层 {layer} 转换 Gerber：{r.converted_path}")
         for w in result.warnings[:20]:
             self._append_log(f"警告：{w}")
         if labeled is not None:
@@ -2185,13 +2123,22 @@ class MainWindow(QMainWindow):
                 lines.append(f"… 另有 {len(labeled) - 12} 个文件，详见运行日志")
             extra = "输出 Gerber：\n" + "\n".join(lines) + "\n\n"
         else:
-            converted = getattr(result, "converted_path", "")
-            extra = f"转换后的 Gerber：{converted}\n" if converted else ""
+            extra = f"输出 Gerber：{result.output_path}\n"
         warning_text = ""
         if result.warnings:
             warning_text = f"提示：{len(result.warnings)} 条警告，详见运行日志。\n\n"
         if self._auto_mode:
             self._append_log("自动压缩任务完成。")
+            outputs_list = (
+                [os.path.abspath(r.output_path) for _, r in labeled]
+                if labeled is not None
+                else ([os.path.abspath(result.output_path)] if result.output_path else [])
+            )
+            self._write_wf_status("completed", 100, f"完成 | {result.output_path}", force=True)
+            self._write_wf_result(True, "completed", outputs_list, [])
+            if self._auto_close_on_finish:
+                self._force_close = True
+                QTimer.singleShot(0, self.close)
             return
         QMessageBox.information(
             self, "压缩完成",
@@ -2231,8 +2178,15 @@ class MainWindow(QMainWindow):
         self.engine_label.setToolTip("")
         self._append_log("失败：\n" + message)
         self._run_log.status("失败", message.splitlines()[0] if message else "")
+        first_line = message.splitlines()[0] if message else "压缩失败"
+        self._write_wf_status("failed", int(self.progress.value() // 10), first_line, force=True)
+        self._write_wf_result(False, "failed", [], [first_line])
         if self._auto_mode:
+            self._exit_code = 1
             self.engine_label.setToolTip("自动压缩失败，详见运行日志")
+            if self._auto_close_on_error:
+                self._force_close = True
+                QTimer.singleShot(0, self.close)
             return
         dialog = ErrorDialog(self, "压缩失败", message, self.log_view.toPlainText())
         dialog.exec_()
@@ -2263,6 +2217,16 @@ class MainWindow(QMainWindow):
         self.engine_label.setText("已取消")
         self.engine_label.setToolTip("")
         self._run_log.status("已取消")
+        self._exit_code = 130
+        finished_paths = [
+            os.path.abspath(getattr(r, "output_path", ""))
+            for _layer, r in completed
+            if getattr(r, "output_path", "")
+        ]
+        self._write_wf_status("cancelled", int(self.progress.value() // 10), "已取消", force=True)
+        self._write_wf_result(False, "failed", finished_paths, ["已取消"])
+        if self._cancel_file_triggered or self._force_close:
+            QTimer.singleShot(0, self.close)
 
     def _on_thread_finished(self) -> None:
         self._elapsed_timer.stop()
@@ -2300,19 +2264,21 @@ class MainWindow(QMainWindow):
                 event.acceptProposedAction()
 
     def closeEvent(self, event) -> None:
+        self._cancel_timer.stop()
         if self._closing:
             event.ignore()
             return
         if self.thread is not None and self.thread.isRunning():
-            ans = QMessageBox.question(
-                self, "正在压缩",
-                "压缩仍在运行。立即终止并退出？",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if ans != QMessageBox.Yes:
-                event.ignore()
-                return
+            if not self._force_close:
+                ans = QMessageBox.question(
+                    self, "正在压缩",
+                    "压缩仍在运行。立即终止并退出？",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if ans != QMessageBox.Yes:
+                    event.ignore()
+                    return
             self._closing = True
             self._cancel()
             # The thread might have finished while the confirmation dialog was
@@ -2353,8 +2319,7 @@ class MainWindow(QMainWindow):
 
 
 def run_gui() -> int:
-    import sys
-
+    configure_stdio_utf8()
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv)
@@ -2363,5 +2328,44 @@ def run_gui() -> int:
     app.setApplicationVersion(__version__)
     app.setWindowIcon(_app_icon())
     w = MainWindow()
+
+    # Handle POSIX SIGTERM / SIGINT gracefully so stopping the GUI from
+    # DieShiftWorkbench cancels running workers and cleans up temp files.
+    sig_received = [False]
+    old_handlers = {}
+
+    def _on_signal(_signum, _frame):
+        sig_received[0] = True
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                old_handlers[sig] = signal.signal(sig, _on_signal)
+            except Exception:
+                pass
+
+    sig_timer = QTimer()
+    sig_timer.setInterval(200)
+
+    def _check_signal():
+        if sig_received[0]:
+            sig_received[0] = False
+            w._force_close = True
+            w._exit_code = 130
+            w.close()
+
+    sig_timer.timeout.connect(_check_signal)
+    sig_timer.start()
+
     w.show()
-    return app.exec_()
+    try:
+        rc = app.exec_()
+    finally:
+        sig_timer.stop()
+        for sig, handler in old_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except Exception:
+                pass
+    return w._exit_code if (rc == 0 and w._exit_code != 0) else rc

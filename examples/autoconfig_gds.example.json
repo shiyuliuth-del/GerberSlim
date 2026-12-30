@@ -5,10 +5,9 @@
     "1": "layout_L1.gbr",
     "2": "layout_L2.gbr"
   },
-  "output": "layout_combined.gbr",
-  "multi_layer": true,
-  "output_format": "custom",
-  "tolerance_um": 0.5,
+  "output_format": "x1",
+  "tolerance_um": 0.2,
+  "no_compress": false,
   "workers": 0,
   "memory_limit_gb": 0,
   "chunk_size_mb": 0,

@@ -41,6 +41,7 @@ from .gerber_io import (
 )
 from .hardware import HardwareProfile, detect_hardware, effective_options
 from .inputs import is_gds_input
+from .platform_utils import configure_worker_blas_threads
 from .resources import ResourceGuard, ResourceSnapshot
 from .model import (
     ChunkSpec,
@@ -427,8 +428,11 @@ def _init_worker(cancel_event, pause_event=None) -> None:
 
     multiprocessing synchronization objects cannot be sent through the task
     queue; passing them through the pool initializer is the supported path.
+    Also enforces single-threaded BLAS/OpenMP inside every worker to prevent
+    thread oversubscription during multi-workspace parallel runs.
     """
     global _WORKER_CANCEL, _WORKER_PAUSE
+    configure_worker_blas_threads()
     _WORKER_CANCEL = _wrap_flag(cancel_event)
     _WORKER_PAUSE = _wrap_flag(pause_event)
 
@@ -458,9 +462,7 @@ class WorkConfig:
     aperture_limit: int = 1000
     aperture_widths: Optional[dict] = None
     disable_d01_fill: bool = False
-    reject_nested_contours: bool = False
     verbose: bool = False
-    circle_flashes: bool = False
 
 
 def _normal_quadrant(q):
@@ -572,11 +574,9 @@ def process_chunk(
                 fit_arcs=cfg.fit_arcs,
                 fit_circles=cfg.fit_circles,
                 flash_circles=cfg.flash_circles,
-                circle_flashes=cfg.circle_flashes,
                 recover_capsules=cfg.recover_capsules,
                 recover_merged_strokes=cfg.recover_merged_strokes,
                 max_contour_points=cfg.max_contour_points,
-                reject_nested_contours=cfg.reject_nested_contours,
             )
             # D01 pad contours are small, clean shapes; skipping the expensive
             # merged-stroke centreline extraction keeps the common flash/region
@@ -587,11 +587,9 @@ def process_chunk(
                 fit_arcs=False,
                 fit_circles=cfg.fit_circles,
                 flash_circles=cfg.flash_circles,
-                circle_flashes=cfg.circle_flashes,
                 recover_capsules=cfg.recover_capsules,
                 recover_merged_strokes=False,
                 max_contour_points=cfg.max_contour_points,
-                reject_nested_contours=cfg.reject_nested_contours,
             )
 
             path_points: list[tuple[int, int]] = []
@@ -1089,46 +1087,6 @@ class EngineCancelled(RuntimeError):
     pass
 
 
-_PACKAGE_PROTECT_TOKENS = (
-    b"GERBERSLIM PACKAGE PROTECT 1",
-    b"GERBERSLIM PACKAGE REGION BEGIN",
-)
-_PACKAGE_EVIDENCE_TOKEN = b"GERBERSLIM PACKAGE EVIDENCE 1"
-
-
-def _scan_package_tokens(path: str) -> tuple[bool, bool]:
-    """Scan the whole file once for internal protection/evidence markers."""
-    protect = False
-    evidence = False
-    overlap = b""
-    try:
-        with open(path, "rb", buffering=1 << 20) as f:
-            while True:
-                chunk = f.read(4 << 20)
-                if not chunk:
-                    break
-                data = overlap + chunk
-                if not protect and any(
-                    token in data for token in _PACKAGE_PROTECT_TOKENS
-                ):
-                    protect = True
-                if not evidence and _PACKAGE_EVIDENCE_TOKEN in data:
-                    evidence = True
-                if protect and evidence:
-                    break
-                overlap = data[-64:]
-    except OSError:
-        return False, False
-    return protect, evidence
-
-
-def _converted_path(output_path: str) -> str:
-    root, ext = os.path.splitext(output_path)
-    if root.lower().endswith("_compressed"):
-        root = root[: -len("_compressed")]
-    return root + "_converted.gbr"
-
-
 @dataclass
 class _ChunkTask:
     spec: ChunkSpec
@@ -1194,6 +1152,10 @@ def _is_cancel_error(exc: BaseException) -> bool:
 
 
 def _make_executor(workers: int, ctx, cancel_event, pause_event=None) -> ProcessPoolExecutor:
+    # Clear PYINSTALLER_RESET_ENVIRONMENT and cap BLAS/OpenMP threads to 1
+    # BEFORE spawning workers so PyInstaller onefile children never re-extract
+    # _MEI* and numpy/shapely imports in workers never spawn a thread storm.
+    configure_worker_blas_threads()
     kwargs = dict(
         max_workers=max(1, int(workers)),
         mp_context=ctx,
@@ -1358,6 +1320,9 @@ class CompressionEngine:
         if self._cancel.is_set():
             raise EngineCancelled("用户已取消")
         self._wait_if_paused()
+        self.options.validate()
+        profile = get_profile(self.options.output_format)
+        no_compress = bool(getattr(self.options, "no_compress", False))
         source_path = os.path.abspath(self.input_path)
         output_path = os.path.abspath(self.output_path)
         if not os.path.isfile(source_path):
@@ -1419,15 +1384,22 @@ class CompressionEngine:
         self._guard = guard
 
         stage_names = ["读取输入文件"]
-        if needs_convert:
-            stage_names.append("GDS/OAS 转换为 Gerber")
-        stage_names += [
-            "扫描并规划分块",
-            "初始化并行引擎",
-            "并行压缩并合并输出",
-            "格式化输出 Gerber",
-            "校验输出并完成",
-        ]
+        if no_compress:
+            if needs_convert:
+                stage_names.append("GDS/OAS 转换为 Gerber")
+            else:
+                stage_names.append("格式化输出 Gerber")
+            stage_names.append("校验输出并完成")
+        else:
+            if needs_convert:
+                stage_names.append("GDS/OAS 转换为 Gerber")
+            stage_names += [
+                "扫描并规划分块",
+                "初始化并行引擎",
+                "并行压缩并合并输出",
+                "格式化输出 Gerber",
+                "校验输出并完成",
+            ]
         stage_no = {name: i + 1 for i, name in enumerate(stage_names)}
         stage_total = len(stage_names)
 
@@ -1439,282 +1411,339 @@ class CompressionEngine:
             "读取输入文件",
             f"：{os.path.basename(source_path)}（{source_size / 1e6:.2f} MB）",
         )
-        converted_path = ""
-        input_path = source_path
-        conv_info: dict = {}
-        package_region_protected = False
-        if needs_convert:
-            if self._cancel.is_set():
-                raise EngineCancelled("用户已取消")
-            from .converter import ConversionCancelled, ConversionError, convert_to_gerber
-
-            converted_path = _converted_path(output_path)
-            source_abs = os.path.abspath(source_path)
-            output_abs = os.path.abspath(output_path)
-            overwrite_allowed = getattr(self.options, "overwrite", True)
-            must_redirect = (
-                os.path.abspath(converted_path) in (source_abs, output_abs)
-                or os.path.normcase(os.path.abspath(converted_path))
-                == os.path.normcase(source_abs)
-                or (not overwrite_allowed and os.path.exists(converted_path))
-            )
-            if must_redirect:
-                root, ext = os.path.splitext(output_path)
-                ext = ext or ".gbr"
-                # Never overwrite the original GDS/OAS input or an existing
-                # converted intermediate when overwrite=false.
-                converted_path = root + "_source" + ext
-                n = 2
-                protected = {source_abs.casefold(), output_abs.casefold()}
-                while (os.path.abspath(converted_path).casefold() in protected
-                       or os.path.exists(converted_path)):
-                    converted_path = root + f"_source{n}" + ext
-                    n += 1
-            conv_name = "GDS/OAS 转换为 Gerber"
-            log_stage(
-                conv_name,
-                f"：{os.path.basename(source_path)} → {os.path.basename(converted_path)}",
-            )
-            self._progress(
-                stage="convert",
-                source_path=source_path,
-                source_size=source_size,
-                total_input=source_size,
-            )
-            last_conv_log = [0]
-
-            def conv_log(message: str) -> None:
-                self._log(f"[{stage_no[conv_name]}/{stage_total}] {message}")
-
-            def conv_progress(event: dict) -> None:
-                self._progress(**event)
-                if event.get("done"):
-                    return
-                polys = int(event.get("polygons", 0))
-                if polys - last_conv_log[0] >= 50000:
-                    last_conv_log[0] = polys
-                    self._log(
-                        f"[{stage_no[conv_name]}/{stage_total}] 转换中："
-                        f"{polys:,} 个多边形，"
-                        f"{event.get('points', 0)} 点"
-                    )
-
-            try:
-                requested_layers = None
-                layer_names = None
-                if self.options.gds_layer_names:
-                    from .layer_spec import LayerSpecError, normalize_layer_specs
-                    try:
-                        layer_names = normalize_layer_specs(
-                            self.options.gds_layer_names
-                        )
-                    except LayerSpecError as exc:
-                        raise ValueError(str(exc)) from exc
-                    if (len(layer_names) > 1
-                            and get_profile(self.options.output_format).id != "custom"):
-                        raise ValueError("多层 Gerber 仅支持自定义RS-274X 输出格式")
-                    requested_layers = {layer for layer, _ in layer_names}
-                elif self.options.gds_layers.strip():
-                    try:
-                        requested_layers = {
-                            int(x) for x in self.options.gds_layers.replace(" ", "").split(",")
-                            if x
-                        }
-                    except ValueError as exc:
-                        raise ValueError("GDS 层号格式应为 2 或 1,2,3") from exc
-                    if not requested_layers:
-                        raise ValueError("GDS 层号不能为空")
-                conv_attempt = 0
-                while True:
-                    conv_attempt += 1
-                    try:
-                        info = convert_to_gerber(
-                            source_path,
-                            converted_path,
-                            log_cb=conv_log,
-                            progress_cb=conv_progress,
-                            cancel_event=self._cancel,
-                            layers=requested_layers,
-                            keep_library=self.options.keep_gds_library,
-                            pause_event=self._pause,
-                            layer_names=layer_names,
-                            package_mode=(
-                                bool(
-                                    getattr(self.options, "package_safe", False)
-                                    or getattr(self.options, "package_group", True)
-                                )
-                                and get_profile(self.options.output_format).id
-                                == "custom"
-                            ),
-                            package_safe=bool(
-                                getattr(self.options, "package_safe", False)
-                            ),
-                            macro_tolerance_um=float(
-                                getattr(self.options, "tolerance_um", 0.5)
-                            ),
-                            macro_safe=bool(
-                                getattr(self.options, "macro_safe", False)
-                            ),
-                        )
-                        break
-                    except ConversionCancelled as exc:
-                        raise EngineCancelled("用户已取消") from exc
-                    except Exception as exc:
-                        if self._cancel.is_set():
-                            raise EngineCancelled("用户已取消") from exc
-                        memory_exc = _is_memory_error(exc)
-                        disk_exc = _is_disk_error(exc)
-                        if (memory_exc or disk_exc) and conv_attempt < 6:
-                            self.current_error = f"{type(exc).__name__}: {exc}"
-                            self._log(
-                                f"[{stage_no[conv_name]}/{stage_total}] 转换阶段资源不足"
-                                f"（第 {conv_attempt} 次）：{self.current_error}；"
-                                "释放内存并等待系统资源恢复后重试…"
-                            )
-                            gc.collect()
-                            try:
-                                from .converter import clear_library_cache
-                                clear_library_cache()
-                            except Exception:
-                                pass
-                            if disk_exc:
-                                if not guard.wait_disk_ready(
-                                    f"磁盘空间不足（{type(exc).__name__}: {exc}）"
-                                ):
-                                    raise EngineCancelled("用户已取消")
-                            if memory_exc:
-                                delay = min(2.0, 0.35 * conv_attempt)
-                                if self._cancel.wait(delay):
-                                    raise EngineCancelled("用户已取消")
-                                self._wait_if_paused()
-                                if not guard.wait_memory_ready():
-                                    raise EngineCancelled("用户已取消")
-                            if not guard.wait_ready():
-                                raise EngineCancelled("用户已取消")
-                            self._wait_if_paused()
-                            if self._cancel.is_set():
-                                raise EngineCancelled("用户已取消")
-                            continue
-                        if isinstance(exc, ConversionError):
-                            raise ValueError(str(exc)) from exc
-                        raise
-            except ConversionCancelled as exc:
-                raise EngineCancelled("用户已取消") from exc
-            except ConversionError as exc:
-                raise ValueError(str(exc)) from exc
-            if self._cancel.is_set():
-                raise EngineCancelled("用户已取消")
-            conv_info = info
-            package_region_protected = bool(
-                info.get("package_region_protected")
-            )
-            log_stage(
-                conv_name,
-                f" 完成：{info['polygons']:,} 个多边形 · "
-                f"{info['output_size'] / 1e6:.2f} MB",
-            )
-            input_path = converted_path
-
-        if self._cancel.is_set():
-            raise EngineCancelled("用户已取消")
-        self._wait_if_paused()
-
-        package_evidence_present = False
-        if not needs_convert and not package_region_protected:
-            # Re-compressing a saved ``*_converted.gbr`` must not flash the
-            # protected whole-package regions into member D03s.
-            protect_present, evidence_present = _scan_package_tokens(input_path)
-            if protect_present:
-                package_region_protected = True
-                self._log(
-                    "检测到整包保护标记：按整包 G36 安全模式重新压缩"
-                )
-            elif evidence_present:
-                package_evidence_present = True
-                self._log(
-                    "检测到封装证据标记：按宏安全模式重新压缩"
-                )
-
-        opts, max_pending = effective_options(self.options, self.hw)
-        _profile = get_profile(self.options.output_format)
-        if _profile.disabled_options:
-            forced = {
-                name: False for name in _profile.disabled_options
-                if hasattr(opts, name)
-            }
-            if forced:
-                opts = replace(opts, **forced)
-        macro_safe_active = bool(
-            (getattr(opts, "macro_safe", False)
-             or getattr(opts, "package_safe", False))
-            and (conv_info.get("package_cells")
-                 or package_evidence_present
-                 or package_region_protected)
-        )
-        if macro_safe_active and not package_region_protected:
-            self._log(
-                "宏安全模式：禁用逐图形/圆弧宏，保留标准 C 闪光与 G36/圆弧压缩"
-            )
-        if package_region_protected:
-            # Whole-package G36 fallback must reach the target rewriter
-            # untouched.  Disable every region-to-flash/shape shortcut so no
-            # member polygon can become an independent package flash.
-            opts = replace(
-                opts,
-                recover_capsules=False,
-                recover_merged_strokes=False,
-            )
-            self._log(
-                "检测到整包 G36 回退：Stage 4 仍可用标准光圈识别加速，"
-                "目标重写器会把 C/R/O/P 闪光降为 G36 区域；"
-                "仅封装复合宏保留一条 D03"
-            )
-        file_size = os.path.getsize(input_path)
-        if file_size <= 0:
-            raise ValueError("转换后的 Gerber 为空")
-        status_ctx["total_input"] = file_size
-        guard.set_input_size(file_size)
-
-        # Keep small files parallel too: a 16 MB fixed chunk would dispatch a
-        # 1.5 MB layout as a single job and leave seven workers idle.
-        chunk_size = int(opts.chunk_size_mb * 1024 * 1024)
-        if not self.options.chunk_size_mb:
-            target = max(256 << 10, file_size // max(1, opts.workers * 4))
-            target = (target // (64 << 10)) * (64 << 10)
-            chunk_size = min(chunk_size, target)
-            self._log(
-                f"自适应分块 {chunk_size / (1024 * 1024):.2f} MB "
-                f"（{max(1, (file_size + chunk_size - 1) // chunk_size)} 块）"
-            )
-
-        if self._cancel.is_set():
-            raise EngineCancelled("用户已取消")
         temp_dir = tempfile.mkdtemp(prefix=".gerberslim_", dir=out_dir)
-        tmp_output = os.path.join(temp_dir, "output.tmp")
-        stats = Stats()
-        warnings: list[str] = []
-        chunks_done = 0
-        bytes_done = 0
-        output_bytes = 0
-        ctx = mp.get_context("spawn")
         final_fd: Optional[int] = None
         executor: Optional[ProcessPoolExecutor] = None
         completed_ok = False
-        current_workers = max(1, int(opts.workers))
-
-        self._log(
-            f"输入 {file_size / (1024 ** 3):.3f} GB · {opts.workers} 进程 · "
-            f"分块 {chunk_size / (1024 * 1024):.2f} MB · "
-            f"内存预算 {opts.memory_limit_gb:.2f} GB"
-        )
-        scan_name = "扫描并规划分块"
-        log_stage(scan_name, f"：{file_size / 1e6:.2f} MB")
-        self._progress(stage="scan", total_input=file_size, workers=opts.workers,
-                       chunk_size=chunk_size / (1024 * 1024))
-
         f = None
         data = None
+
         try:
+            input_path = source_path
+            conv_info: dict = {}
+            if needs_convert:
+                if self._cancel.is_set():
+                    raise EngineCancelled("用户已取消")
+                from .converter import (
+                    ConversionCancelled,
+                    ConversionError,
+                    convert_to_gerber,
+                )
+
+                # Intermediate converted Gerber lives only inside temp_dir and
+                # is never left behind in the output folder.
+                converted_tmp = os.path.join(temp_dir, "converted_source.gbr")
+                conv_name = "GDS/OAS 转换为 Gerber"
+                log_stage(
+                    conv_name,
+                    f"：{os.path.basename(source_path)} → "
+                    f"{os.path.basename(output_path)}"
+                    + ("（不压缩模式）" if no_compress else "（临时转换）"),
+                )
+                self._progress(
+                    stage="convert",
+                    source_path=source_path,
+                    source_size=source_size,
+                    total_input=source_size,
+                )
+                last_conv_log = [0]
+
+                def conv_log(message: str) -> None:
+                    self._log(f"[{stage_no[conv_name]}/{stage_total}] {message}")
+
+                def conv_progress(event: dict) -> None:
+                    self._progress(**event)
+                    if event.get("done"):
+                        return
+                    polys = int(event.get("polygons", 0))
+                    if polys - last_conv_log[0] >= 50000:
+                        last_conv_log[0] = polys
+                        self._log(
+                            f"[{stage_no[conv_name]}/{stage_total}] 转换中："
+                            f"{polys:,} 个多边形，"
+                            f"{event.get('points', 0)} 点"
+                        )
+
+                try:
+                    requested_layers = None
+                    if self.options.gds_layers.strip():
+                        parts = [
+                            p.strip()
+                            for p in self.options.gds_layers.replace(";", ",")
+                            .replace(" ", ",")
+                            .split(",")
+                            if p.strip()
+                        ]
+                        if len(parts) > 1:
+                            raise ValueError(
+                                "一张图纸只能包含一层图形，GDS 层号只能指定单个层号"
+                            )
+                        try:
+                            requested_layers = {int(parts[0])}
+                        except ValueError as exc:
+                            raise ValueError("GDS 层号必须为非负整数") from exc
+                    conv_attempt = 0
+                    while True:
+                        conv_attempt += 1
+                        try:
+                            info = convert_to_gerber(
+                                source_path,
+                                converted_tmp,
+                                log_cb=conv_log,
+                                progress_cb=conv_progress,
+                                cancel_event=self._cancel,
+                                layers=requested_layers,
+                                keep_library=self.options.keep_gds_library,
+                                pause_event=self._pause,
+                                output_format=profile.id,
+                            )
+                            break
+                        except ConversionCancelled as exc:
+                            raise EngineCancelled("用户已取消") from exc
+                        except Exception as exc:
+                            if self._cancel.is_set():
+                                raise EngineCancelled("用户已取消") from exc
+                            memory_exc = _is_memory_error(exc)
+                            disk_exc = _is_disk_error(exc)
+                            if (memory_exc or disk_exc) and conv_attempt < 6:
+                                self.current_error = f"{type(exc).__name__}: {exc}"
+                                self._log(
+                                    f"[{stage_no[conv_name]}/{stage_total}] 转换阶段资源不足"
+                                    f"（第 {conv_attempt} 次）：{self.current_error}；"
+                                    "释放内存并等待系统资源恢复后重试…"
+                                )
+                                gc.collect()
+                                try:
+                                    from .converter import clear_library_cache
+                                    clear_library_cache()
+                                except Exception:
+                                    pass
+                                if disk_exc:
+                                    if not guard.wait_disk_ready(
+                                        f"磁盘空间不足（{type(exc).__name__}: {exc}）"
+                                    ):
+                                        raise EngineCancelled("用户已取消")
+                                if memory_exc:
+                                    delay = min(2.0, 0.35 * conv_attempt)
+                                    if self._cancel.wait(delay):
+                                        raise EngineCancelled("用户已取消")
+                                    self._wait_if_paused()
+                                    if not guard.wait_memory_ready():
+                                        raise EngineCancelled("用户已取消")
+                                if not guard.wait_ready():
+                                    raise EngineCancelled("用户已取消")
+                                self._wait_if_paused()
+                                if self._cancel.is_set():
+                                    raise EngineCancelled("用户已取消")
+                                continue
+                            if isinstance(exc, ConversionError):
+                                raise ValueError(str(exc)) from exc
+                            raise
+                except ConversionCancelled as exc:
+                    raise EngineCancelled("用户已取消") from exc
+                except ConversionError as exc:
+                    raise ValueError(str(exc)) from exc
+                if self._cancel.is_set():
+                    raise EngineCancelled("用户已取消")
+                conv_info = info
+                log_stage(
+                    conv_name,
+                    f" 完成：{info['polygons']:,} 个多边形 · "
+                    f"{info['output_size'] / 1e6:.2f} MB",
+                )
+                input_path = converted_tmp
+
+            if self._cancel.is_set():
+                raise EngineCancelled("用户已取消")
+            self._wait_if_paused()
+
+            if no_compress:
+                self._log("不压缩模式：跳过几何压缩，仅输出压缩前的标准 Gerber 图纸")
+                if needs_convert:
+                    target_tmp = input_path
+                    uncompressed_size = os.path.getsize(target_tmp)
+                    uncompressed_stats = Stats(
+                        regions=int(conv_info.get("polygons", 0)),
+                        contours=int(conv_info.get("polygons", 0)),
+                        vertices_in=int(conv_info.get("points", 0)),
+                        vertices_out=int(conv_info.get("points", 0)),
+                    )
+                else:
+                    format_name = "格式化输出 Gerber"
+                    log_stage(
+                        format_name,
+                        f"：目标 {profile.label}（不压缩模式）…",
+                    )
+                    target_tmp = os.path.join(temp_dir, "target_output.gbr")
+                    self._progress(
+                        stage="format",
+                        total_input=source_size,
+                        format_done=0,
+                        format_total=source_size,
+                        profile=profile.short_label,
+                    )
+                    last_format_event = [0.0]
+
+                    def format_progress_nc(done: int, total: int) -> None:
+                        now = time.monotonic()
+                        if done < total and now - last_format_event[0] < 0.25:
+                            return
+                        last_format_event[0] = now
+                        self._progress(
+                            stage="format",
+                            total_input=source_size,
+                            format_done=done,
+                            format_total=total,
+                            profile=profile.short_label,
+                        )
+
+                    try:
+                        rewrite_gerber(
+                            source_path,
+                            target_tmp,
+                            profile.id,
+                            cancel_event=self._cancel,
+                            pause_event=self._pause,
+                            log_cb=self._log,
+                            progress_cb=format_progress_nc,
+                            tolerance_um=float(self.options.tolerance_um),
+                        )
+                    except TargetFormatError as exc:
+                        raise ValueError(
+                            f"目标 Gerber 格式转换失败（{profile.label}）：{exc}"
+                        ) from exc
+                    except InterruptedError as exc:
+                        raise EngineCancelled("用户已取消") from exc
+                    uncompressed_size = source_size
+                    uncompressed_stats = Stats()
+
+                final_name = "校验输出并完成"
+                log_stage(final_name, "：正在校验目标 Gerber 兼容性并写入最终输出…")
+                target_size = os.path.getsize(target_tmp)
+                self._progress(
+                    stage="validate",
+                    total_input=uncompressed_size,
+                    validate_done=0,
+                    validate_total=target_size,
+                    profile=profile.short_label,
+                )
+                last_validate_event = [0.0]
+
+                def validate_progress_nc(done: int, total: int) -> None:
+                    now = time.monotonic()
+                    if done < total and now - last_validate_event[0] < 0.25:
+                        return
+                    last_validate_event[0] = now
+                    self._progress(
+                        stage="validate",
+                        total_input=uncompressed_size,
+                        validate_done=done,
+                        validate_total=total,
+                        profile=profile.short_label,
+                    )
+
+                try:
+                    validation = validate_target_file(
+                        target_tmp,
+                        profile.id,
+                        cancel_event=self._cancel,
+                        progress_cb=validate_progress_nc,
+                    )
+                except (GerberValidationError, TargetFormatError):
+                    if self._cancel.is_set():
+                        raise EngineCancelled("用户已取消")
+                    raise
+                except InterruptedError as exc:
+                    raise EngineCancelled("用户已取消") from exc
+                self._log(
+                    f"[{stage_no[final_name]}/{stage_total}] "
+                    f"Gerber 版本校验通过：{validation.display()}"
+                )
+                elapsed = time.monotonic() - started
+                if self._cancel.is_set():
+                    raise EngineCancelled("用户已取消")
+                os.replace(target_tmp, output_path)
+                out_size = os.path.getsize(output_path)
+                result = CompressionResult(
+                    input_path=source_path,
+                    output_path=output_path,
+                    input_size=uncompressed_size,
+                    output_size=out_size,
+                    elapsed_s=elapsed,
+                    chunks=0,
+                    stats=uncompressed_stats,
+                    warnings=[],
+                    workers=1,
+                    chunk_size_bytes=0,
+                    source_path=source_path,
+                    source_size=source_size,
+                    converted_path="",
+                    gerber_version=validation.display(),
+                )
+                self._log(
+                    f"[{stage_no[final_name]}/{stage_total}] 完成（不压缩模式）："
+                    f"{os.path.basename(output_path)} · {format_duration(elapsed)}"
+                )
+                self._progress(
+                    stage="done",
+                    total_input=uncompressed_size,
+                    input_done=uncompressed_size,
+                    output_bytes=out_size,
+                    chunks_done=0,
+                    stats=uncompressed_stats.as_dict(),
+                    result=result,
+                )
+                self._worker_result = result
+                completed_ok = True
+                return result
+
+            opts, max_pending = effective_options(self.options, self.hw)
+            if profile.disabled_options:
+                forced = {
+                    name: False for name in profile.disabled_options
+                    if hasattr(opts, name)
+                }
+                if forced:
+                    opts = replace(opts, **forced)
+            file_size = os.path.getsize(input_path)
+            if file_size <= 0:
+                raise ValueError("转换后的 Gerber 为空")
+            status_ctx["total_input"] = file_size
+            guard.set_input_size(file_size)
+
+            # Keep small files parallel too: a 16 MB fixed chunk would dispatch a
+            # 1.5 MB layout as a single job and leave seven workers idle.
+            chunk_size = int(opts.chunk_size_mb * 1024 * 1024)
+            if not self.options.chunk_size_mb:
+                target = max(256 << 10, file_size // max(1, opts.workers * 4))
+                target = (target // (64 << 10)) * (64 << 10)
+                chunk_size = min(chunk_size, target)
+                self._log(
+                    f"自适应分块 {chunk_size / (1024 * 1024):.2f} MB "
+                    f"（{max(1, (file_size + chunk_size - 1) // chunk_size)} 块）"
+                )
+
+            if self._cancel.is_set():
+                raise EngineCancelled("用户已取消")
+            tmp_output = os.path.join(temp_dir, "output.tmp")
+            stats = Stats()
+            warnings: list[str] = []
+            chunks_done = 0
+            bytes_done = 0
+            output_bytes = 0
+            ctx = mp.get_context("spawn")
+            current_workers = max(1, int(opts.workers))
+
+            self._log(
+                f"输入 {file_size / (1024 ** 3):.3f} GB · {opts.workers} 进程 · "
+                f"分块 {chunk_size / (1024 * 1024):.2f} MB · "
+                f"内存预算 {opts.memory_limit_gb:.2f} GB"
+            )
+            scan_name = "扫描并规划分块"
+            log_stage(scan_name, f"：{file_size / 1e6:.2f} MB")
+            self._progress(stage="scan", total_input=file_size, workers=opts.workers,
+                           chunk_size=chunk_size / (1024 * 1024))
+
             f, data = _open_readonly(input_path)
             # The fast path needs absolute coordinates and no step-repeat
             # blocks.  Fall back to the state-carrying streaming parser if
@@ -1795,14 +1824,6 @@ class CompressionEngine:
             # pure-D01 files.  Otherwise a generated aperture can redefine the
             # source aperture (e.g. D10) and corrupt every stroke using it.
             used_apertures = collect_aperture_ids(data, header_scan_limit)
-            package_dcodes = conv_info.get("package_dcodes") or ()
-            if package_dcodes:
-                used_apertures.update(int(d) for d in package_dcodes)
-            elif (package_region_protected or package_evidence_present) and not needs_convert:
-                # Saved converted Gerber may define package macros anywhere in
-                # the stream.  Reserve the converter's macro range so Stage 4
-                # cannot redefine those D codes.
-                used_apertures.update(range(11, 4001))
             aperture_widths = collect_aperture_diameters(
                 data, header_scan_limit,
                 header_state.format.decimals if header_state is not None else 6,
@@ -1915,7 +1936,6 @@ class CompressionEngine:
                 fit_arcs=opts.fit_arcs,
                 fit_circles=opts.fit_circles,
                 flash_circles=opts.flash_circles,
-                circle_flashes=(_profile.id == "custom"),
                 recover_capsules=opts.recover_capsules,
                 recover_merged_strokes=opts.recover_merged_strokes,
                 max_contour_points=opts.max_contour_points,
@@ -1923,7 +1943,6 @@ class CompressionEngine:
                 aperture_limit=max(1, min(1000, free_size)),
                 aperture_widths=aperture_widths,
                 disable_d01_fill=disable_d01_fill,
-                reject_nested_contours=(_profile.id == "custom"),
                 verbose=opts.verbose,
             )
             safe_cfg = replace(
@@ -2652,8 +2671,6 @@ class CompressionEngine:
                     log_cb=self._log,
                     progress_cb=format_progress,
                     tolerance_um=float(opts.tolerance_um),
-                    layer_encoding="gbk" if needs_convert else None,
-                    macro_safe=macro_safe_active,
                 )
             except TargetFormatError as exc:
                 raise ValueError(
@@ -2711,7 +2728,7 @@ class CompressionEngine:
                 raise EngineCancelled("用户已取消")
             os.replace(target_tmp, output_path)
             result = CompressionResult(
-                input_path=input_path,
+                input_path=source_path,
                 output_path=output_path,
                 input_size=file_size,
                 output_size=os.path.getsize(output_path),
@@ -2723,7 +2740,7 @@ class CompressionEngine:
                 chunk_size_bytes=int(chunk_size),
                 source_path=source_path,
                 source_size=source_size,
-                converted_path=converted_path,
+                converted_path="",
                 gerber_version=validation.display(),
             )
             self._log(

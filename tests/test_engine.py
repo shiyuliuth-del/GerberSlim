@@ -67,7 +67,7 @@ class EngineTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _run(self, workers=2, chunk_mb=1, output_format="custom",
+    def _run(self, workers=2, chunk_mb=1, output_format="x1",
              fill_closed_paths=False):
         eng = CompressionEngine(
             str(self.inp), str(self.out),
@@ -92,11 +92,9 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(self.out.exists())
         self.assertLess(result.output_size, result.input_size * 0.6)
         self.assertGreater(result.stats.regions, 0)
-        text = self.out.read_bytes().decode("gbk", "replace")
+        text = self.out.read_text("ascii")
         self.assertIn("G75*", text)
-        # Repeated curved/capsule regions may be lowered to macros; either
-        # representation is valid custom RS-274X output.
-        self.assertTrue("G36*" in text or "%AMMACRO" in text)
+        self.assertTrue("G36*" in text or "D03*" in text)
         self.assertIn("M02*", text)
 
     def test_multichunk_prologue_and_modal_points(self):
@@ -104,8 +102,8 @@ class EngineTests(unittest.TestCase):
         self.assertGreater(self.inp.stat().st_size, 1_000_000)
         result = self._run(workers=4, chunk_mb=1)
         self.assertGreaterEqual(result.chunks, 2)
-        text = self.out.read_bytes().decode("gbk", "replace")
-        self.assertGreaterEqual(text.count("%LPD*%"), 2)
+        text = self.out.read_text("ascii")
+        self.assertGreaterEqual(text.count("%LPD*%"), 1)
         self.assertGreaterEqual(text.count("G75*"), 1)
         self.assertGreaterEqual(text.count("D01*"), 200)
         self.assertIn("M02*", text)
@@ -116,9 +114,9 @@ class EngineTests(unittest.TestCase):
         result = self._run(workers=2, chunk_mb=1)
         self.assertEqual(result.stats.regions, 0)
         data = self.out.read_bytes()
-        self.assertTrue(data.startswith(b"%FSLAX55Y55*MOMM*%\r\n"))
-        self.assertTrue(data.endswith(b"M02*\r\n"))
-        decode = data.decode("gbk")
+        self.assertTrue(data.startswith(b"%FSLAX46Y46*%\n%MOMM*%\n"))
+        self.assertTrue(data.endswith(b"M02*\n"))
+        decode = data.decode("ascii")
         self.assertNotIn("G04", decode)
 
     def test_corrupt_gds_fails_without_output(self):
@@ -242,8 +240,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result.stats.draw_paths, 1)
         self.assertGreater(result.stats.arcs, 0)
         self.assertLess(result.stats.draw_points_out, result.stats.draw_points_in)
-        text = self.out.read_bytes().decode("gbk", "replace")
-        self.assertTrue("G02X" in text or "G03X" in text)
+        text = self.out.read_text("ascii")
+        self.assertTrue("G02*" in text or "G03*" in text)
 
     def test_closed_contour_is_filled_region(self):
         pts = circle_points(100000, 0, 50000, n=256)
@@ -258,15 +256,15 @@ class EngineTests(unittest.TestCase):
         self.inp.write_text("\n".join(lines) + "\n", encoding="ascii")
         result = self._run(workers=2, chunk_mb=1)
         self.assertEqual(result.stats.filled_paths, 0)
-        text = self.out.read_bytes().decode("gbk", "replace")
-        # Custom output lowers D01 strokes to G36 stroke regions, but must
-        # keep the closed path as an outline rather than filling its interior.
-        self.assertGreater(text.count("G36*"), 0)
+        text = self.out.read_text("ascii")
+        # Default leaves closed D01 contours as outline strokes (no G36 fill).
+        self.assertEqual(text.count("G36*"), 0)
+        self.assertIn("D01*", text)
         result = self._run(
             workers=2, chunk_mb=1, fill_closed_paths=True
         )
         self.assertEqual(result.stats.filled_paths, 1)
-        text = self.out.read_bytes().decode("gbk", "replace")
+        text = self.out.read_text("ascii")
         # Legacy option: a closed pad may collapse to a flash or filled region.
         self.assertTrue("G36*" in text or "D03*" in text, text)
 
@@ -321,7 +319,9 @@ class EngineTests(unittest.TestCase):
         self.assertNotIn("I0J0D01*", text)
         self.assertIn("X0Y2000000", text)
 
-    def test_region_boundary_uses_g01_only(self):
+    def test_region_boundary_uses_standard_x1_syntax(self):
+        from gerber_compressor.target_format import validate_target_file
+
         pts = [(round(30000 * math.cos(2 * math.pi * i / 64)),
                 round(15000 * math.sin(2 * math.pi * i / 64)))
                for i in range(64)]
@@ -331,11 +331,10 @@ class EngineTests(unittest.TestCase):
         lines += [f"X{x}Y{y}D01*" for x, y in pts[1:]]
         lines += [f"X{pts[0][0]}Y{pts[0][1]}D01*", "M02*"]
         self.inp.write_text("\n".join(lines) + "\n", encoding="ascii")
-        self._run(workers=1, chunk_mb=1)
-        text = self.out.read_bytes().decode("gbk", "replace")
+        self._run(workers=1, chunk_mb=1, fill_closed_paths=True)
+        text = self.out.read_text("ascii")
         self.assertIn("G36*", text)
-        self.assertNotIn("G02*", text)
-        self.assertNotIn("G03*", text)
+        validate_target_file(str(self.out), "x1")
 
     def test_incremental_compatibility_path(self):
         pts = [(0, 0), (10000, 0), (10000, 10000), (0, 10000)]
@@ -347,10 +346,10 @@ class EngineTests(unittest.TestCase):
         self.inp.write_text("\n".join(lines) + "\n", encoding="ascii")
         result = self._run(workers=1, chunk_mb=1)
         self.assertGreater(result.input_size, 0)
-        text = self.out.read_bytes().decode("gbk", "replace")
-        self.assertIn("%FSLAX55Y55*MOMM*%", text)
-        self.assertTrue("G36*" in text or "%AMMACRO" in text)
-        self.assertTrue("D02*" in text or "D03*" in text)
+        text = self.out.read_text("ascii")
+        self.assertIn("%FSLAX46Y46*%", text)
+        self.assertIn("%MOMM*%", text)
+        self.assertTrue("G36*" in text or "D03*" in text)
 
     def test_consecutive_regions_defer_restore_and_modal_flashes(self):
         lines = [
@@ -367,12 +366,10 @@ class EngineTests(unittest.TestCase):
         lines.append("M02*")
         self.inp.write_text("\n".join(lines) + "\n", encoding="ascii")
         self._run(workers=1, chunk_mb=1)
-        text = self.out.read_bytes().decode("gbk", "replace")
-        # Repeated identical rectangles are lowered to one custom MACRO
-        # aperture and four flashes (no R aperture in custom dialect).
+        text = self.out.read_text("ascii")
+        # Repeated identical rectangles become a standard R aperture and 4 flashes.
         self.assertEqual(text.count("D03*"), 4)
-        self.assertIn("%AMMACRO", text)
-        self.assertNotIn("%ADDR", text)
+        self.assertIn("R,", text)
         flash_lines = [line for line in text.splitlines() if line.endswith("D03*")]
         self.assertEqual(len(flash_lines), 4)
         for line in flash_lines:
@@ -553,12 +550,12 @@ class EngineTests(unittest.TestCase):
         self.inp.write_text("\n".join(lines) + "\n", encoding="ascii")
         result = self._run(workers=2, chunk_mb=1)
         self.assertGreaterEqual(result.chunks, 2)
-        text = self.out.read_bytes().decode("gbk", "replace")
-        # Final target output is a single canonical custom file regardless of
+        text = self.out.read_text("ascii")
+        # Final target output is a single canonical standard X1 file regardless of
         # internal chunk prologues; all 1500 shapes must survive.
         self.assertGreaterEqual(result.stats.regions, 1500)
         self.assertEqual(text.count("D03*") + text.count("G36*"), 1500)
-        self.assertIn("%AMMACRO", text)
+        self.assertIn("R,", text)
 
 
 if __name__ == "__main__":

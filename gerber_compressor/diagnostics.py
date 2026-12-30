@@ -60,6 +60,8 @@ def format_error_report(
             lines.append(
                 "压缩参数: "
                 f"容差={options.tolerance_um:g}µm, "
+                f"不压缩模式={bool(getattr(options, 'no_compress', False))}, "
+                f"格式={options.output_format}, "
                 f"进程={options.workers or '自动'}, "
                 f"内存预算={options.memory_limit_gb or '自动'}GB, "
                 f"分块={options.chunk_size_mb or '自动'}MB, "

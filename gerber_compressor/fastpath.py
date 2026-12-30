@@ -5,6 +5,7 @@ import ctypes
 import mmap
 import os
 import re
+import sys
 from typing import Iterator
 
 from .gerber_io import StatementStream, apply_statement, parse_statement
@@ -32,7 +33,7 @@ def drop_mapped_pages(data, start: int, end: int) -> None:
             fn(flag, a, b - a)
         except (OSError, ValueError, AttributeError):
             pass
-    if os.name == "nt":
+    if sys.platform == "win32":
         # Windows has no madvise.  Trim the working set occasionally so a
         # sequential scan of a 10 GB mapping does not retain every page.
         global _WIN_TRIM_COUNTER

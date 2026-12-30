@@ -29,15 +29,18 @@ from . import __version__
 from .autoconfig import (
     AutoConfig,
     AutoConfigError,
+    _discover_single_drawing,
     find_startup_config,
     load_startup_config,
     software_config_dir,
 )
+from .converter import ConversionCancelled
 from .engine import CompressionEngine, EngineCancelled
 from .hardware import detect_hardware
 from .inputs import is_gds_input
 from .jobplan import JobPlanError, build_auto_jobs
 from .model import Options, format_duration
+from .platform_utils import configure_stdio_utf8, has_gui_display, is_frozen
 from .runlog import RunLog
 
 
@@ -176,12 +179,20 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="result_file", default=None,
         help="原子结果 JSON 路径",
     )
+    p.add_argument(
+        "--cancel-file", dest="cancel_file", default=None,
+        help="协同取消标记文件路径（文件出现时立即中止计算）",
+    )
     p.add_argument("--quiet", action="store_true", help="静默 stdout 输出（文件仍写入）")
     p.add_argument(
         "--log-format", choices=("text", "jsonl"), default="text",
         help=argparse.SUPPRESS,
     )
     p.add_argument("--force", action="store_true", help="覆盖已有输出")
+    p.add_argument(
+        "--no-compress", dest="no_compress", action="store_true",
+        help="不压缩模式：跳过几何压缩，仅输出压缩前的标准 Gerber 图纸",
+    )
     p.add_argument("--version", action="store_true", help="打印版本号并退出")
     p.add_argument("-h", "--help", action="store_true", help="显示帮助并退出")
     return p
@@ -192,25 +203,41 @@ def _selected_config_path(args) -> Optional[str]:
         return _cli_path(args.config)
     for env_name in ("PLP_WF_STARTUP_CONFIG", "GERBERSLIM_CONFIG_PATH"):
         cand = _env_path(env_name)
-        if cand and os.path.isfile(cand):
+        if cand:
             return cand
     found = find_startup_config(software_config_dir())
     if found:
         return found
-    # Headless convenience: also honor a GerberSlim.json placed in the
-    # current working directory when the software directory has none.
-    try:
-        return find_startup_config(os.getcwd())
-    except Exception:
-        return None
+    job_dir = _env_path("PLP_WF_JOB_DIR")
+    if job_dir:
+        found = find_startup_config(job_dir)
+        if found:
+            return found
+    # Only fall back to CWD in non-frozen source runs; frozen binaries must
+    # strictly resolve sibling configs from Path(sys.executable).resolve().parent.
+    if not is_frozen():
+        try:
+            return find_startup_config(os.getcwd())
+        except Exception:
+            return None
+    return None
 
 
-def _headless_requested(args, config_path: Optional[str]) -> bool:
-    if args.headless or args.config or args.status_file or args.result_file:
+def _headless_requested(
+    args, config_path: Optional[str], *, cli_mode: bool = False
+) -> bool:
+    if (args.headless or args.config or args.status_file
+            or args.result_file or getattr(args, "cancel_file", None)):
         return True
     if _env_true("PLP_WF_HEADLESS") or _env_true("GERBERSLIM_HEADLESS"):
         return True
     if config_path and _raw_headless_flag(config_path):
+        return True
+    # When launched via main.py on a Linux server without DISPLAY /
+    # WAYLAND_DISPLAY (and without an explicit QT_QPA_PLATFORM override),
+    # automatically use the zero-Qt headless path instead of launching GUI.
+    # Classic CLI invocations (cli_mode=True) are already Qt-free.
+    if not cli_mode and not has_gui_display():
         return True
     return False
 
@@ -272,12 +299,14 @@ def atomic_write_json(path: Optional[str], payload: Any) -> bool:
         os.replace(tmp_path, target)
         tmp_path = None
         return True
-    except Exception:
+    except BaseException as exc:
         if tmp_path:
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+        if not isinstance(exc, Exception):
+            raise
         return False
 
 
@@ -546,18 +575,12 @@ def _failure_outputs(reporter: HeadlessReporter, outputs: list[str]) -> None:
 
 
 def _run_headless(args) -> int:
-    try:
-        if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        if hasattr(sys.stderr, "reconfigure"):
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+    configure_stdio_utf8()
 
     config_path = _selected_config_path(args)
     raw = _read_raw_config(config_path)
     source = _config_source(raw) if raw else {}
-    base_dir = os.path.dirname(os.path.abspath(config_path)) if config_path else os.getcwd()
+    base_dir = os.path.dirname(os.path.abspath(config_path)) if config_path else software_config_dir()
 
     cli_log = _cli_path(args.log)
     cfg_log = _raw_config_path_value(
@@ -589,6 +612,19 @@ def _run_headless(args) -> int:
         or _env_path("GERBERSLIM_RESULT_FILE")
     )
 
+    cli_cancel = _cli_path(getattr(args, "cancel_file", None))
+    cfg_cancel = _raw_config_path_value(
+        source,
+        ("cancel_file", "cancel_path", "stop_file", "abort_file", "取消文件"),
+        base_dir,
+    ) if source else None
+    cancel_path = (
+        cli_cancel
+        or cfg_cancel
+        or _env_path("PLP_WF_CANCEL_FILE")
+        or _env_path("GERBERSLIM_CANCEL_FILE")
+    )
+
     raw_input = _raw_config_path_value(
         source,
         ("input", "input_path", "input_file", "file", "drawing", "source",
@@ -602,21 +638,22 @@ def _run_headless(args) -> int:
     ) if source else None
 
     cli_input = _cli_path(args.input) or _cli_path(getattr(args, "positional", None))
+    if not cli_input and not config_path:
+        wf_in = _env_path("PLP_WF_INPUT_DIR")
+        if wf_in:
+            cli_input = _discover_single_drawing(wf_in)
     cli_output = _cli_path(args.output)
+    wf_output_dir = _env_path("PLP_WF_OUTPUT_DIR")
 
     protected = [
-        config_path, status_path, result_path,
+        config_path, status_path, result_path, cancel_path,
         raw_input, raw_output, cli_input, cli_output,
     ]
     for raw_p in list(protected):
         if not raw_p or os.path.isdir(raw_p):
             continue
         root, ext = os.path.splitext(os.path.abspath(raw_p))
-        protected.extend([
-            root + "_converted.gbr",
-            root + "_compressed" + (ext or ".gbr"),
-            root + "_source" + (ext or ".gbr"),
-        ])
+        protected.append(root + "_compressed" + (ext or ".gbr"))
     runlog = RunLog(log_path, protected_paths=protected)
     runlog.open()
     reporter = HeadlessReporter(runlog, status_path, result_path, quiet=bool(args.quiet))
@@ -629,7 +666,7 @@ def _run_headless(args) -> int:
         reporter.emit_standard(f"[STATUS] STATUS 失败 | {message}")
         reporter.write_status("failed", 0, message, force=True)
         reporter.write_result(False, "failed", [], [message])
-        _write_stderr(message)
+        _write_stderr(f"[ERR] {message}")
         return 2
 
     # Load the startup config (or build an equivalent config from CLI args).
@@ -642,24 +679,33 @@ def _run_headless(args) -> int:
             if not os.path.isfile(inp):
                 raise JobPlanError(f"输入文件不存在: {inp}")
             out = cli_output
-            if not out:
+            if not out and not is_gds_input(inp):
                 from .jobplan import _default_output
-                out = _default_output(inp)
+                out = _default_output(inp, no_compress=bool(args.no_compress))
+                if wf_output_dir:
+                    out = os.path.join(wf_output_dir, os.path.basename(out))
             cfg = AutoConfig(
                 config_path="",
-                base_dir=os.path.dirname(inp) or os.getcwd(),
+                base_dir=os.path.dirname(inp) or software_config_dir(),
                 input_path=inp,
                 output_path=out,
-                options=Options(overwrite=bool(args.force)),
+                output_dir=wf_output_dir if not out else None,
+                options=Options(
+                    overwrite=bool(args.force),
+                    no_compress=bool(args.no_compress),
+                ),
                 overwrite=bool(args.force),
                 auto_start=True,
-                multi_layer=True,
                 headless=True,
                 no_window=True,
                 log_file=log_path,
                 status_file=status_path,
                 result_file=result_path,
+                cancel_file=cancel_path,
                 quiet=bool(args.quiet),
+                workbench_mode=_env_true("DIE_SHIFT_WORKBENCH"),
+                job_dir=_env_path("PLP_WF_JOB_DIR"),
+                job_name=os.environ.get("PLP_WF_JOB_NAME", "").strip() or None,
             )
         else:
             raise JobPlanError(
@@ -673,7 +719,7 @@ def _run_headless(args) -> int:
         reporter.message = message
         reporter.write_status("failed", 0, message, force=True)
         reporter.write_result(False, "failed", [], [message])
-        _write_stderr(message)
+        _write_stderr(f"[ERR] {message}")
         runlog.close()
         return 2
 
@@ -685,12 +731,16 @@ def _run_headless(args) -> int:
     if bool(args.force):
         cfg.overwrite = True
         cfg.options.overwrite = True
+    if bool(getattr(args, "no_compress", False)):
+        cfg.options.no_compress = True
     if cli_log:
         cfg.log_file = cli_log
     if cli_status:
         cfg.status_file = cli_status
     if cli_result:
         cfg.result_file = cli_result
+    if cli_cancel:
+        cfg.cancel_file = cli_cancel
     reporter.quiet = bool(args.quiet or cfg.quiet)
     if status_path is None:
         status_path = cfg.status_file
@@ -698,6 +748,8 @@ def _run_headless(args) -> int:
     if result_path is None:
         result_path = cfg.result_file
         reporter.result_path = result_path
+    if cancel_path is None:
+        cancel_path = cfg.cancel_file
 
     # Never let status/result JSON overwrite the config, input, or target.
     for label, candidate in (("状态文件", status_path), ("结果文件", result_path)):
@@ -705,6 +757,7 @@ def _run_headless(args) -> int:
             ("配置", cfg.config_path),
             ("输入", cfg.input_path),
             ("输出", cfg.output_path),
+            ("取消标记", cancel_path),
         ):
             if _same_path(candidate, protected_path):
                 message = f"{label}路径与{protected_label}文件冲突：{candidate}"
@@ -717,14 +770,14 @@ def _run_headless(args) -> int:
                 reporter.status_line("失败", message)
                 reporter.write_status("failed", 0, message, force=True)
                 reporter.write_result(False, "failed", [], [message])
-                _write_stderr(message)
+                _write_stderr(f"[ERR] {message}")
                 runlog.close()
                 return 2
 
     # Protect all config/source/target files from log truncation.
     protect_extra = [
         cfg.config_path, cfg.input_path, cfg.output_path,
-        cfg.log_file, cfg.status_file, cfg.result_file,
+        cfg.log_file, cfg.status_file, cfg.result_file, cancel_path,
     ]
     runlog.update_protected([p for p in protect_extra if isinstance(p, str) and p])
     if status_path and os.path.abspath(status_path) == os.path.abspath(runlog.path or ""):
@@ -732,7 +785,7 @@ def _run_headless(args) -> int:
         reporter.status_line("失败", message)
         reporter.write_status("failed", 0, message, force=True)
         reporter.write_result(False, "failed", [], [message])
-        _write_stderr(message)
+        _write_stderr(f"[ERR] {message}")
         runlog.close()
         return 2
 
@@ -741,75 +794,65 @@ def _run_headless(args) -> int:
         reporter.status_line("失败", message)
         reporter.write_status("failed", 0, message, force=True)
         reporter.write_result(False, "failed", [], [message])
-        _write_stderr(message)
+        _write_stderr(f"[ERR] {message}")
         runlog.close()
         return 2
 
     reporter.write_status("running", 0, "启动", force=True)
-    reporter.status_line("启动", f"版本 {__version__} · 输入 {cfg.input_path} · 无窗口模式")
+    start_parts = [f"版本 {__version__}", f"输入 {cfg.input_path}", "无窗口模式"]
+    if cfg.job_name:
+        start_parts.append(f"任务 {cfg.job_name}")
+    reporter.status_line("启动", " · ".join(start_parts))
     reporter.progress(0, "启动", force=True)
+    if cfg.job_dir:
+        reporter.emit_info(f"[INFO] 工作台任务目录：{cfg.job_dir}")
     meta_summary = cfg.metadata_summary_text()
     if meta_summary:
         reporter.emit_info(meta_summary)
-    reporter.emit_info(f"输出格式：{cfg.options.output_format} · 容差 {cfg.options.tolerance_um:g}µm")
+    mode_label = "不压缩模式" if cfg.options.no_compress else f"容差 {cfg.options.tolerance_um:g}µm"
+    reporter.emit_info(f"输出格式：{cfg.options.output_format} · {mode_label}")
 
-    # Plan jobs (including GDS/OAS layer list scan).
-    reporter.progress(1, "规划任务", force=True)
-    try:
-        jobs = build_auto_jobs(cfg, cfg.input_path)
-    except Exception as exc:
-        message = _format_error(exc)
-        reporter.status_line("失败", message)
-        reporter.write_status("failed", reporter.progress_value, message, force=True)
-        reporter.write_result(False, "failed", [], [message])
-        _write_stderr(message)
-        runlog.close()
-        return 2
+    cancel_event = threading.Event()
+    cancel_reason = [""]
+    engine_lock = threading.Lock()
+    engine_holder: list[Optional[CompressionEngine]] = [None]
+    watch_stop = threading.Event()
+    watcher_thread: Optional[threading.Thread] = None
 
-    protect_jobs: list[str] = []
-    for jinp, jout, _jopts, _layer in jobs:
-        protect_jobs.append(jinp)
-        protect_jobs.append(jout)
-        root, ext = os.path.splitext(jout)
-        protect_jobs.extend([
-            root + "_converted.gbr",
-            root + "_source" + (ext or ".gbr"),
-        ])
-    for label, candidate in (("状态文件", status_path), ("结果文件", result_path)):
-        for job_path in protect_jobs:
-            if _same_path(candidate, job_path):
-                message = f"{label}路径与输入/输出路径冲突：{candidate}"
-                if label == "状态文件":
-                    reporter.status_path = None
-                    status_path = None
-                else:
-                    reporter.result_path = None
-                    result_path = None
-                reporter.status_line("失败", message)
-                reporter.write_status("failed", reporter.progress_value, message, force=True)
-                reporter.write_result(False, "failed", [], [message])
-                _write_stderr(message)
-                runlog.close()
-                return 2
-    runlog.update_protected(protect_jobs)
+    def _trigger_cancel(reason: str) -> None:
+        if not cancel_reason[0]:
+            cancel_reason[0] = reason
+        cancel_event.set()
+        with engine_lock:
+            eng_ref = engine_holder[0]
+        if eng_ref is not None:
+            try:
+                eng_ref.cancel()
+            except Exception:
+                pass
 
-    hw = detect_hardware()
-    reporter.emit_info(hw.summary())
-    if len(jobs) == 1:
-        reporter.emit_info(f"输出：{jobs[0][1]}")
-    else:
-        reporter.emit_info(f"共 {len(jobs)} 个任务，将逐个转换并压缩。")
-
-    outputs: list[str] = []
-    total_jobs = len(jobs)
-    current_engine: Optional[CompressionEngine] = None
-    cancelled = False
-    failed_message = ""
-    started_at = time.monotonic()
+    if cancel_path and os.path.exists(cancel_path):
+        cancel_reason[0] = f"检测到取消文件：{cancel_path}"
+        cancel_event.set()
 
     old_handlers: dict[int, Any] = {}
 
     def _handle_signal(signum, frame):
+        try:
+            sig_label = signal.Signals(signum).name
+        except Exception:
+            sig_label = str(signum)
+        if not cancel_reason[0]:
+            cancel_reason[0] = f"收到终止信号 {sig_label}"
+        cancel_event.set()
+        # Only touch the lock-free shared cancellation byte inside the signal
+        # handler; full process termination happens in the exception handler.
+        eng_ref = engine_holder[0]
+        if eng_ref is not None:
+            try:
+                eng_ref._cancel.set()
+            except Exception:
+                pass
         raise KeyboardInterrupt
 
     for sig_name in ("SIGINT", "SIGTERM"):
@@ -820,75 +863,178 @@ def _run_headless(args) -> int:
             except Exception:
                 pass
 
-    try:
-        for idx, (jinp, jout, jopts, layer) in enumerate(jobs, 1):
-            if total_jobs > 1:
-                reporter.emit_info(
-                    f"[{idx}/{total_jobs}] 层 {layer} → {jout}"
-                )
-            else:
-                reporter.emit_info(f"开始处理：{jinp} → {jout}")
-            reporter.status_line(
-                "运行中",
-                f"{jinp} → {jout}" + (
-                    f" · 任务 {idx}/{total_jobs}" if total_jobs > 1 else ""
-                ),
-            )
-            mapper = _ProgressMapper(reporter, idx - 1, total_jobs)
-
-            def log_cb(message: str) -> None:
-                reporter.emit_info(message)
-
-            def progress_cb(event: dict) -> None:
-                mapper.callback(event)
-
-            eng = CompressionEngine(
-                jinp, jout, jopts, hw, progress_cb, log_cb
-            )
-            current_engine = eng
-            try:
-                result = eng.run()
-            except EngineCancelled:
-                cancelled = True
-                break
-            except KeyboardInterrupt:
+    if cancel_path and not cancel_event.is_set():
+        def _watch_cancel_file() -> None:
+            while not watch_stop.wait(0.15):
                 try:
-                    eng.cancel()
-                except Exception:
+                    if os.path.exists(cancel_path):
+                        _trigger_cancel(f"检测到取消文件：{cancel_path}")
+                        return
+                except OSError:
                     pass
+
+        watcher_thread = threading.Thread(
+            target=_watch_cancel_file,
+            name="gerberslim-cancel-watcher",
+            daemon=True,
+        )
+        watcher_thread.start()
+
+    outputs: list[str] = []
+    planned_targets: list[str] = []
+    cancelled = cancel_event.is_set()
+    failed_message = ""
+    config_error_rc = 0
+    started_at = time.monotonic()
+
+    try:
+        if not cancelled:
+            # Plan jobs (including GDS/OAS layer list scan).
+            reporter.progress(1, "规划任务", force=True)
+            try:
+                jobs = build_auto_jobs(
+                    cfg, cfg.input_path, cancel_event=cancel_event
+                )
+            except (ConversionCancelled, KeyboardInterrupt):
                 cancelled = True
-                break
+                jobs = []
             except Exception as exc:
                 failed_message = _format_error(exc)
-                stage = getattr(eng, "stage", "")
-                if stage:
-                    failed_message += f"（阶段：{stage}）"
-                runlog.write(traceback.format_exc(), level="ERROR")
-                break
-            current_engine = None
-            out_path = os.path.abspath(result.output_path)
-            outputs.append(out_path)
-            reporter.emit_output(out_path)
-            if result.converted_path:
-                reporter.emit_info(f"转换中间 Gerber：{os.path.abspath(result.converted_path)}")
-            reporter.emit_info(
-                f"完成：{result.output_size} bytes · "
-                f"缩减 {result.ratio * 100:.2f}% · 用时 {format_duration(result.elapsed_s)}"
-            )
+                config_error_rc = 2
+                jobs = []
+        else:
+            jobs = []
+
+        if not cancelled and not failed_message:
+            protect_jobs: list[str] = []
+            for jinp, jout, _jopts, _layer in jobs:
+                protect_jobs.append(jinp)
+                protect_jobs.append(jout)
+                planned_targets.append(jout)
+            for label, candidate in (("状态文件", status_path), ("结果文件", result_path)):
+                for job_path in protect_jobs:
+                    if _same_path(candidate, job_path):
+                        failed_message = f"{label}路径与输入/输出路径冲突：{candidate}"
+                        if label == "状态文件":
+                            reporter.status_path = None
+                            status_path = None
+                        else:
+                            reporter.result_path = None
+                            result_path = None
+                        config_error_rc = 2
+                        break
+                if failed_message:
+                    break
+            if not failed_message:
+                runlog.update_protected(protect_jobs)
+
+        if not cancelled and not failed_message:
+            hw = detect_hardware(config_path=cfg.config_path or None)
+            reporter.emit_info(hw.summary())
+            if len(jobs) == 1:
+                reporter.emit_info(f"输出：{jobs[0][1]}")
+            else:
+                reporter.emit_info(f"共 {len(jobs)} 个任务，将逐个转换并压缩。")
+
+            total_jobs = len(jobs)
+            for idx, (jinp, jout, jopts, layer) in enumerate(jobs, 1):
+                if cancel_event.is_set() or (cancel_path and os.path.exists(cancel_path)):
+                    if not cancel_reason[0] and cancel_path:
+                        cancel_reason[0] = f"检测到取消文件：{cancel_path}"
+                    cancelled = True
+                    break
+                if total_jobs > 1:
+                    reporter.emit_info(
+                        f"[{idx}/{total_jobs}] 层 {layer} -> {jout}"
+                    )
+                else:
+                    reporter.emit_info(f"开始处理：{jinp} -> {jout}")
+                reporter.status_line(
+                    "运行中",
+                    f"{jinp} -> {jout}" + (
+                        f" · 任务 {idx}/{total_jobs}" if total_jobs > 1 else ""
+                    ),
+                )
+                mapper = _ProgressMapper(reporter, idx - 1, total_jobs)
+
+                def log_cb(message: str) -> None:
+                    reporter.emit_info(message)
+
+                def progress_cb(event: dict) -> None:
+                    mapper.callback(event)
+
+                eng = CompressionEngine(
+                    jinp, jout, jopts, hw, progress_cb, log_cb
+                )
+                with engine_lock:
+                    engine_holder[0] = eng
+                if cancel_event.is_set():
+                    eng.cancel()
+                    cancelled = True
+                    break
+                try:
+                    result = eng.run()
+                except EngineCancelled:
+                    cancelled = True
+                    break
+                except KeyboardInterrupt:
+                    try:
+                        eng.cancel()
+                    except Exception:
+                        pass
+                    cancelled = True
+                    break
+                except Exception as exc:
+                    failed_message = _format_error(exc)
+                    stage = getattr(eng, "stage", "")
+                    if stage:
+                        failed_message += f"（阶段：{stage}）"
+                    runlog.write(traceback.format_exc(), level="ERROR")
+                    break
+                finally:
+                    with engine_lock:
+                        if engine_holder[0] is eng:
+                            engine_holder[0] = None
+                out_path = os.path.abspath(result.output_path)
+                outputs.append(out_path)
+                reporter.emit_output(out_path)
+                if jopts.no_compress:
+                    reporter.emit_info(
+                        f"完成（不压缩模式）：{result.output_size} bytes · "
+                        f"用时 {format_duration(result.elapsed_s)}"
+                    )
+                else:
+                    reporter.emit_info(
+                        f"完成：{result.output_size} bytes · "
+                        f"缩减 {result.ratio * 100:.2f}% · 用时 {format_duration(result.elapsed_s)}"
+                    )
     finally:
+        watch_stop.set()
+        if watcher_thread is not None:
+            watcher_thread.join(timeout=1.0)
         for sig, handler in old_handlers.items():
             try:
                 signal.signal(sig, handler)
             except Exception:
                 pass
+        if cancelled:
+            for target in planned_targets:
+                for suffix in (".tmp", ".part"):
+                    stale = target + suffix
+                    if os.path.isfile(stale):
+                        try:
+                            os.unlink(stale)
+                        except OSError:
+                            pass
 
     if cancelled:
+        reason = cancel_reason[0] or "用户取消"
         reporter.progress_value = max(0, min(100, reporter.progress_value))
-        reporter.message = "已取消"
-        reporter.status_line("已取消", "用户取消")
-        reporter.write_status("cancelled", reporter.progress_value, "已取消", force=True)
-        reporter.write_result(False, "failed", outputs, ["已取消"])
-        runlog.status("已取消", "无窗口模式任务已取消")
+        reporter.message = f"已取消（{reason}）" if cancel_reason[0] else "已取消"
+        reporter.status_line("已取消", reason)
+        reporter.write_status("cancelled", reporter.progress_value, reporter.message, force=True)
+        reporter.write_result(False, "failed", outputs, [reporter.message])
+        runlog.status("已取消", reason)
         runlog.close()
         return 130
 
@@ -897,9 +1043,9 @@ def _run_headless(args) -> int:
         reporter.status_line("失败", failed_message)
         reporter.write_status("failed", reporter.progress_value, failed_message, force=True)
         reporter.write_result(False, "failed", outputs, [failed_message])
-        _write_stderr(failed_message)
+        _write_stderr(f"[ERR] {failed_message}")
         runlog.close()
-        return 1
+        return config_error_rc or 1
 
     elapsed = max(0.0, time.monotonic() - started_at)
     reporter.progress(100, "完成", force=True)
@@ -936,7 +1082,7 @@ def maybe_run_headless(argv=None, *, cli_mode: bool = False) -> Optional[int]:
         _write_stdout(f"GerberSlim {__version__}")
         return 0
     config_path = _selected_config_path(args)
-    if not _headless_requested(args, config_path):
+    if not _headless_requested(args, config_path, cli_mode=cli_mode):
         return None
     return _run_headless(args)
 

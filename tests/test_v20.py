@@ -1,18 +1,16 @@
 from __future__ import annotations
 
+import math
 import tempfile
 import unittest
 from pathlib import Path
 
-from gerber_compressor.target_format import (
-    _parse_canonical_region_block,
-    _scan_definitions,
-    rewrite_gerber,
-    validate_custom_rs274x,
-    TargetFormatError,
-)
 from gerber_compressor.profiles import get_profile
-from tests.test_formats import CUSTOM_SAMPLE
+from gerber_compressor.target_format import (
+    _scan_modern_header,
+    rewrite_gerber,
+    validate_target_file,
+)
 
 
 class AuditV20Tests(unittest.TestCase):
@@ -31,16 +29,17 @@ class AuditV20Tests(unittest.TestCase):
             inp = d / "comment_pct.gbr"
             out = d / "out.gbr"
             inp.write_text(text, encoding="ascii", newline="")
-            defs = _scan_definitions(str(inp), get_profile("custom"), None, 0.5)
-            self.assertIn(10, defs.defs)
-            # The G04 comment is stripped by the custom target, while the
-            # aperture definition after it must still be discovered.
-            rewrite_gerber(str(inp), str(out), "custom", tolerance_um=0.5)
-
-
+            header_lines = _scan_modern_header(
+                str(inp), get_profile("x1"), None
+            )
+            self.assertIn("%ADD10C,0.1*%", header_lines)
+            rewrite_gerber(str(inp), str(out), "x1", tolerance_um=0.2)
+            validate_target_file(str(out), "x1")
+            out_text = out.read_text("ascii")
+            self.assertIn("%ADD10C,0.1*%", out_text)
+            self.assertNotIn("G04", out_text)
 
     def test_c_shaped_sector_is_not_replaced_by_solid_circle(self):
-        import math
         from gerber_compressor.geometry import CircleShape, ParsedContour
         from gerber_compressor.gconsistency import verify_circle
         from gerber_compressor.model import Options
@@ -76,73 +75,33 @@ class AuditV20Tests(unittest.TestCase):
         self.assertEqual(st3.quadrant, "single")
         self.assertEqual(st3.unit_name, "MM")
 
-    def test_canonical_parser_rejects_straight_ij_and_empty_region(self):
-        valid = (
-            b"G36*\r\nG01X0Y0D02*\r\nX100000Y0D01*\r\n"
-            b"G03X200000Y100000I0J100000D01*\r\n"
-            b"G01X200000Y200000D01*\r\nX0Y200000D01*\r\nX0Y0D01*\r\n"
-            b"G37*\r\n"
-        )
-        self.assertIsNotNone(_parse_canonical_region_block(valid, need_sig=True))
-        bad_straight = valid.replace(b"X100000Y0D01*", b"X100000Y0I1J1D01*", 1)
-        self.assertIsNone(_parse_canonical_region_block(bad_straight, need_sig=True))
-        empty = b"G36*\r\nG01X0Y0D02*\r\nG37*\r\n"
-        self.assertIsNone(_parse_canonical_region_block(empty, need_sig=False))
-
     def test_near_full_arc_with_quantised_endpoints_is_split_not_dropped(self):
         head = (
-            "%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\n%ADD10C,0.1*%\n"
+            "%FSLAX47Y47*%\n%MOMM*%\n%LPD*%\n%ADD10C,0.1*%\n"
             "G54D10*\nG75*\nG01*\n"
         )
-        # Source endpoints differ by 1 nm but both round to the same FS55
-        # target point; this is almost a full circle, not a tiny arc.
+        # Source endpoints differ by 0.1 nm in FS47 and round to the same
+        # FS46 target point; this is almost a full circle, so it must split
+        # into two controlled arcs rather than be dropped.
         text = (
             head
-            + "G36*\nG01X1000000Y0D02*\n"
-            "G03X1000000Y-1I-1000000J0D01*\n"
-            "G01X1000000Y0D01*\nG37*\nM02*\n"
+            + "G36*\nG01X10000000Y0D02*\n"
+            "G03X10000000Y-1I-10000000J0D01*\n"
+            "G01X10000000Y0D01*\nG37*\nM02*\n"
         )
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             inp = d / "nearfull.gbr"
             out = d / "out.gbr"
             inp.write_text(text, encoding="ascii")
-            rewrite_gerber(str(inp), str(out), "custom", tolerance_um=0.5)
-            text_out = out.read_bytes().decode("gbk", "replace")
-            self.assertGreaterEqual(text_out.count("G03X"), 2)
-            validate_custom_rs274x(str(out))
-
-    def test_validator_rejects_bad_radius_and_noncanonical_region(self):
-        valid = CUSTOM_SAMPLE.replace("\n", "\r\n").encode("gbk")
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            p = d / "valid.gbr"
-            p.write_bytes(valid)
-            validate_custom_rs274x(str(p))
-
-            bad_radius = d / "bad_radius.gbr"
-            bad_radius.write_bytes(
-                valid.replace(
-                    b"G03X1025000Y1005000I0J5000D01*",
-                    b"G03X1025000Y1005000I0J100D01*",
-                    1,
-                )
-            )
-            with self.assertRaises(TargetFormatError) as ctx:
-                validate_custom_rs274x(str(bad_radius))
-            self.assertIn("圆弧起终点半径差", str(ctx.exception))
-
-            bad_modal = d / "bad_modal.gbr"
-            bad_modal.write_bytes(
-                valid.replace(
-                    b"G01X1025000Y1015000D01*",
-                    b"X1025000Y1015000D01*",
-                    1,
-                )
-            )
-            with self.assertRaises(TargetFormatError) as ctx2:
-                validate_custom_rs274x(str(bad_modal))
-            self.assertIn("圆弧后直线必须显式写 G01X", str(ctx2.exception))
+            rewrite_gerber(str(inp), str(out), "x1", tolerance_um=0.2)
+            text_out = out.read_text("ascii")
+            arc_lines = [
+                ln for ln in text_out.splitlines()
+                if "I" in ln and "J" in ln and ln.endswith("D01*")
+            ]
+            self.assertGreaterEqual(len(arc_lines), 2)
+            validate_target_file(str(out), "x1")
 
 
 if __name__ == "__main__":

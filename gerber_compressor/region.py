@@ -468,11 +468,6 @@ def _fast_region(
         return None
 
     if len(contours) > 1 and _contours_bbox_overlap(contours):
-        if getattr(options, "reject_nested_contours", False):
-            raise RegionError(
-                "G36 区域包含嵌套或重叠轮廓（孔），自定义RS-274X 单轮廓区域"
-                "无法无损表示；请改用 Gerber X1/X2/X3 或先做布尔/拆孔处理"
-            )
         if _copy_arc_region_raw(
             stream, state, writer, body, m37, stats, allow_multi=True
         ):
@@ -650,7 +645,7 @@ def optimize_contour(
                 cxi, cyi = x0 + dx, y0 + dy
                 if validate_circle(contour.points, cxi, cyi, r, tol_units):
                     circle = CircleShape(cxi, cyi, r, {"residual": 0.0})
-                    if options.flash_circles or getattr(options, "circle_flashes", False):
+                    if options.flash_circles:
                         return "circle", circle
                     if options.fit_arcs:
                         # Keep the real vertex radii: circle_to_path uses
@@ -672,7 +667,7 @@ def optimize_contour(
                     "circle",
                     (circle.cx - x0, circle.cy - y0, circle.radius),
                 )
-            if options.flash_circles or getattr(options, "circle_flashes", False):
+            if options.flash_circles:
                 return "circle", circle
             if options.fit_arcs:
                 return "path", circle_to_path(contour.points, circle)
@@ -1078,12 +1073,6 @@ def process_region(
                 warnings.append("区域内部的扩展属性未被保留")
             if (len(pending_contours) > 1
                     and _contours_bbox_overlap(pending_contours)):
-                if getattr(options, "reject_nested_contours", False):
-                    raise RegionError(
-                        "G36 区域包含嵌套或重叠轮廓（孔），自定义RS-274X "
-                        "单轮廓区域无法无损表示；请改用 Gerber X1/X2/X3 "
-                        "或先做布尔/拆孔处理"
-                    )
                 raise RegionError(
                     "G36 区域包含嵌套或重叠轮廓（孔），当前压缩路径无法"
                     "无损保留填充语义"

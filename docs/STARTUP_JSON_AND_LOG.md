@@ -253,7 +253,7 @@ JSON 中的相对路径相对 `GerberSlim.json` 所在目录解析。
 - 每次启动**截断重写**，不追加、不轮转、不生成 `GerberSlim.1.log` 等第二个文件。
 - 若软件目录不可写，依次尝试：
   1. 当前工作目录 `GerberSlim.log`
-  2. 系统临时目录 `GerberSlim.log`
+  2. 系统临时目录 `GerberSlim-<PID>.log`（带进程 PID 后缀，避免多实例并行抢占）
 - 自动化测试/特殊部署可用环境变量 `GERBERSLIM_LOG_PATH` 指定唯一日志路径。
 - CLI 可用 `--log <path>` 显式指定本次唯一日志文件。
 

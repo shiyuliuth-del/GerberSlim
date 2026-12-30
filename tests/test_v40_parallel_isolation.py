@@ -342,5 +342,49 @@ class WorkbenchQSettingsIsolationTests(unittest.TestCase):
             self.assertAlmostEqual(after_standalone["tolerance_v3"], 0.45)
 
 
+class RunLogTempFallbackIsolationTests(unittest.TestCase):
+    def test_temp_fallback_uses_pid_suffix_and_avoids_multi_instance_collision(self):
+        from gerber_compressor.runlog import RunLog, _candidate_paths
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            blocker = d / "not_a_dir"
+            blocker.write_text("x", encoding="utf-8")
+            tmp_dir = d / "tmp"
+            tmp_dir.mkdir()
+
+            env_clean = dict(os.environ)
+            env_clean.pop("GERBERSLIM_LOG_PATH", None)
+            with mock.patch.dict(os.environ, env_clean, clear=True), \
+                 mock.patch("gerber_compressor.runlog._software_dir", return_value=str(blocker)), \
+                 mock.patch("os.getcwd", return_value=str(blocker)), \
+                 mock.patch("tempfile.gettempdir", return_value=str(tmp_dir)):
+                with mock.patch("os.getpid", return_value=11111):
+                    cands1 = _candidate_paths()
+                    self.assertTrue(cands1[-1].endswith("GerberSlim-11111.log"))
+                    log1 = RunLog().open()
+                    try:
+                        self.assertTrue(log1.available)
+                        self.assertEqual(Path(log1.path), (tmp_dir / "GerberSlim-11111.log").resolve())
+                        log1.write("INSTANCE-1")
+                    finally:
+                        log1.close()
+
+                with mock.patch("os.getpid", return_value=22222):
+                    cands2 = _candidate_paths()
+                    self.assertTrue(cands2[-1].endswith("GerberSlim-22222.log"))
+                    log2 = RunLog().open()
+                    try:
+                        self.assertTrue(log2.available)
+                        self.assertEqual(Path(log2.path), (tmp_dir / "GerberSlim-22222.log").resolve())
+                        log2.write("INSTANCE-2")
+                    finally:
+                        log2.close()
+
+            self.assertIn("INSTANCE-1", (tmp_dir / "GerberSlim-11111.log").read_text(encoding="utf-8"))
+            self.assertIn("INSTANCE-2", (tmp_dir / "GerberSlim-22222.log").read_text(encoding="utf-8"))
+            self.assertFalse((tmp_dir / "GerberSlim.log").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

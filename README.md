@@ -24,6 +24,11 @@ JSON `"no_compress": true`），此时仅输出压缩前的标准 Gerber。输�
 
 ---
 
+## V32 更新（临时目录回退日志 PID 隔离）
+
+- **临时目录回退日志防多实例抢占**：[gerber_compressor/runlog.py](gerber_compressor/runlog.py) 在未设置 `GERBERSLIM_LOG_PATH` 且程序目录与当前目录均不可写时，系统临时目录回退日志路径由固定 `GerberSlim.log` 改为带进程 PID 后缀的 `GerberSlim-<PID>.log`，避免多工作区并行实例同时截断/抢占同一临时日志文件。
+- **验证**：新增临时目录 PID 回退日志隔离回归测试；全量自动化测试 **218 / 218** 全部通过。
+
 ## V31 更新（单层标准 Gerber X1、不压缩模式、Linux 离线打包与多工作区并行隔离）
 
 - **仅单层标准 Gerber，默认 Gerber X1**：

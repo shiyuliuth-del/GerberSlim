@@ -40,7 +40,9 @@ def _candidate_paths() -> list[str]:
         candidates.append(os.path.join(os.getcwd(), LOG_FILENAME))
     except OSError:
         pass
-    candidates.append(os.path.join(tempfile.gettempdir(), LOG_FILENAME))
+    candidates.append(
+        os.path.join(tempfile.gettempdir(), f"GerberSlim-{os.getpid()}.log")
+    )
     # Preserve order while removing duplicates.
     seen: set[str] = set()
     out: list[str] = []
